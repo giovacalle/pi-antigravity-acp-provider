@@ -44,7 +44,7 @@ function setup(
 	}, mode, store, runtimeOptions);
 	runtimes.push(runtime);
 	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
-		method: string; prompt?: unknown; mode?: string; sessionId?: string; pid?: number;
+		method: string; prompt?: unknown; mode?: string; sessionId?: string; pid?: number; params?: { _meta?: unknown };
 	});
 	return { root, runtime, connections, entries };
 }
@@ -323,6 +323,55 @@ describe("slash commands", () => {
 		expect(joined).not.toBe("/logout");
 		expect(joined).not.toMatch(/^\/usage(?:\s|$)/iu);
 		for (const text of texts) expect(text).not.toMatch(/(?:\s|^)\/plan(?:\s|$)/u);
+	});
+});
+
+describe("eager Pi tools", () => {
+	const toolTurn = (runtime: AntigravityRuntime, messages: Context["messages"]) =>
+		drain(runtime.stream(model, { tools, messages }, { sessionId: "eager", apiKey: "test-key" }));
+	const eager = { eagerMcpServers: ["pi-bridge"], mcpMaxOutputBytes: 1048576 };
+	const workflows = { disabledTools: ["run_workflow"] };
+
+	it("loads the Pi bridge eagerly when tools are attached", async () => {
+		const { runtime, entries } = setup();
+		await toolTurn(runtime, [user("hello")]);
+		expect(entries().find((entry) => entry.method === "session/new")?.params?._meta).toEqual({ antigravity: { ...workflows, ...eager } });
+	});
+
+	it("merges eager loading with the builtin filter", async () => {
+		const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-eager-config-")); roots.push(agentDir);
+		fs.mkdirSync(path.join(agentDir, "antigravity-acp-provider"), { recursive: true });
+		fs.writeFileSync(path.join(agentDir, "antigravity-acp-provider", "config.json"), JSON.stringify({ enabledTools: [] }));
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+		try {
+			const { runtime, entries } = setup();
+			await toolTurn(runtime, [user("hello")]);
+			expect(entries().find((entry) => entry.method === "session/new")?.params?._meta).toEqual({ antigravity: { ...workflows, enabledTools: [], ...eager } });
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("sends no eager keys without tools", async () => {
+		const { runtime, entries } = setup();
+		await turn(runtime, [user("hello")]);
+		expect(entries().find((entry) => entry.method === "session/new")?.params?._meta).toEqual({ antigravity: workflows });
+	});
+
+	it("sends no eager keys when the agent lacks MCP over HTTP", async () => {
+		const { runtime, entries } = setup("no-mcp");
+		await toolTurn(runtime, [user("hello")]);
+		expect(entries().find((entry) => entry.method === "session/new")?.params?._meta).toEqual({ antigravity: workflows });
+	});
+
+	it("resends eager loading on resume", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const first = setup(undefined, "yolo", store);
+		const message = await toolTurn(first.runtime, [user("hello")]); await first.runtime.close();
+		const second = setup(undefined, "yolo", store);
+		expect((await toolTurn(second.runtime, [user("hello"), message, user("next", 2)])).stopReason).toBe("stop");
+		expect(second.entries().find((entry) => entry.method === "session/resume")?.params?._meta).toEqual({ antigravity: { ...workflows, ...eager } });
 	});
 });
 

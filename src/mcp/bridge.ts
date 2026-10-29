@@ -24,6 +24,9 @@ const DEFAULT_PROGRESS_KEEPALIVE_MS = 15_000;
 export const BASH_TIMEOUT_CAP_SECONDS = 150;
 // Pi's built-in bash takes seconds and rejects a timeout whose milliseconds exceed setTimeout's limit.
 export const PI_BASH_MAX_TIMEOUT_SECONDS = 2_147_483_647 / 1000;
+// Antigravity spills results above this limit to a file the model may be unable to read,
+// and inlines at most 48 KiB of any result anyway.
+export const MCP_MAX_OUTPUT_BYTES = 1024 * 1024;
 
 interface BridgeTool {
 	mcpName: string;
