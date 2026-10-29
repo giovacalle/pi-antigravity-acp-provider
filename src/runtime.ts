@@ -49,6 +49,7 @@ import { credentialIdentity, hasSavedGoogleLogin, isGoogleLoginMarker } from "./
 import { ensureAntigravityAcpReady } from "./acp/setup.js";
 import { HeadlessOAuthRelay, shouldUseHeadlessOAuth } from "./acp/headless-oauth.js";
 import {
+	MCP_MAX_OUTPUT_BYTES,
 	PiMcpBridge,
 	piToolFingerprint,
 	planToolProjection,
@@ -979,10 +980,11 @@ export class AntigravityRuntime {
 			const saved = piSessionId ? this.sessionStore?.get(piSessionId) : undefined;
 			let session: AcpNewSessionResponse | undefined;
 			let restored = false;
+			const meta = sessionMeta(mcpServer?.name);
 			if (saved?.cwd === cwd && saved.credentialId === credentialId) {
 				if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
 					try {
-						const resumed = await connection.resumeSession(saved.acpSessionId, cwd, mcpServers, signal);
+						const resumed = await connection.resumeSession(saved.acpSessionId, cwd, mcpServers, signal, meta);
 						session = { sessionId: saved.acpSessionId, ...resumed };
 						restored = true;
 					} catch {
@@ -991,7 +993,7 @@ export class AntigravityRuntime {
 				}
 				if (!session && initialize.agentCapabilities?.loadSession === true) {
 					try {
-						const loaded = await connection.loadSession(saved.acpSessionId, cwd, mcpServers, signal);
+						const loaded = await connection.loadSession(saved.acpSessionId, cwd, mcpServers, signal, meta);
 						session = { sessionId: saved.acpSessionId, ...loaded };
 						restored = true;
 					} catch {
@@ -999,7 +1001,7 @@ export class AntigravityRuntime {
 					}
 				}
 			}
-			session ??= await connection.newSession(cwd, signal, mcpServers);
+			session ??= await connection.newSession(cwd, signal, mcpServers, meta);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const mode = this.permissionMode;
 			const modeId = permissionModeId(session, mode);
@@ -1382,6 +1384,12 @@ function adaptPromptToCapabilities(parts: PromptParts, initialize: InitializeRes
 		output.push(block);
 	}
 	return { ...parts, prompt: output };
+}
+
+// Antigravity keeps neither eager servers nor the output limit across resume, so both go on every setup.
+// The connection merges these keys over the configured enabledTools/disabledTools filter.
+function sessionMeta(eagerServer: string | undefined): Record<string, unknown> | undefined {
+	return eagerServer ? { antigravity: { eagerMcpServers: [eagerServer], mcpMaxOutputBytes: MCP_MAX_OUTPUT_BYTES } } : undefined;
 }
 
 function permissionView(permission: PendingPermission): PermissionView {
