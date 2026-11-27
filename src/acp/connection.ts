@@ -219,15 +219,29 @@ export class AntigravityAcpConnection {
 		);
 	}
 
+	private sessionMetadata(meta?: Record<string, unknown>) {
+		// Callers may add _meta; their antigravity object is merged over the
+		// configured tool filter so it can override enabledTools/disabledTools.
+		const antigravity = meta?.antigravity;
+		return {
+			...meta,
+			antigravity: {
+				...this.sessionToolMetadata.antigravity,
+				...(antigravity && typeof antigravity === "object" && !Array.isArray(antigravity) ? antigravity : {}),
+			},
+		};
+	}
+
 	async newSession(
 		cwd: string,
 		signal?: AbortSignal,
 		mcpServers: McpServer[] = [],
+		meta?: Record<string, unknown>,
 	): Promise<AcpNewSessionResponse> {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, _meta: this.sessionToolMetadata }),
+				this.connection.agent.request(methods.agent.session.new, { cwd, mcpServers, _meta: this.sessionMetadata(meta) }),
 				this.operationTimeoutMs,
 				"session/new",
 			),
@@ -246,11 +260,12 @@ export class AntigravityAcpConnection {
 		cwd: string,
 		mcpServers: McpServer[] = [],
 		signal?: AbortSignal,
+		meta?: Record<string, unknown>,
 	): Promise<SessionState> {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
+				this.connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers, _meta: this.sessionMetadata(meta) }),
 				this.operationTimeoutMs,
 				"session/load",
 			),
@@ -264,11 +279,12 @@ export class AntigravityAcpConnection {
 		cwd: string,
 		mcpServers: McpServer[] = [],
 		signal?: AbortSignal,
+		meta?: Record<string, unknown>,
 	): Promise<SessionState> {
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
-				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, _meta: this.sessionToolMetadata }),
+				this.connection.agent.request(methods.agent.session.resume, { sessionId, cwd, mcpServers, _meta: this.sessionMetadata(meta) }),
 				this.operationTimeoutMs,
 				"session/resume",
 			),
