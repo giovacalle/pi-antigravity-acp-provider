@@ -785,10 +785,8 @@ describe("quota exhaustion", () => {
 			error: expect.objectContaining({ code: "quota" }),
 			details: { reason: "account_exhausted", model: expect.any(String), resetAt: new Date(resetAt).toISOString() },
 		})]);
-		const snapshot = await runtime.snapshot();
-		expect(snapshot.bindings).toBe(1);
-		expect(snapshot.processes[0]?.alive).toBe(true);
-		expect(store.get("quota")?.messageCount ?? 0).toBe(0);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(store.get("quota")).toBeUndefined();
 	});
 
 	it("converts the absolute reset date to ISO", async () => {
@@ -826,6 +824,49 @@ describe("quota exhaustion", () => {
 		});
 		expect(isRetryableAssistantError(message)).toBe(false);
 		expect(store.get("exhausted")?.messageCount ?? 0).toBe(0);
+	});
+
+	it("retries after quota replies without duplicating the request in the Antigravity session", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime } = setup(undefined, "yolo", store);
+		const first = await turn(runtime, [user("hello")], "quota-retry");
+		expect(first.stopReason).toBe("stop");
+		const retry = [user("hello"), first, user("quota until 3", 2)];
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const refused = await turn(runtime, retry, "quota-retry");
+			expect(refused.errorMessage).toMatch(/^Antigravity quota exceeded/u);
+		}
+		const recovered = await turn(runtime, retry, "quota-retry");
+		expect(recovered.stopReason).toBe("stop");
+		expect(recovered.content).toEqual([{ type: "text", text: "copies: 1" }]);
+	});
+
+	it("fails an over-long input reported as a reply so Pi can compact", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime } = setup(undefined, "yolo", store);
+		const first = await turn(runtime, [user("hello")], "overflow");
+		const message = await turn(runtime, [user("hello"), first, user("overflow reply", 2)], "overflow");
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toMatch(/^Antigravity context overflow: /u);
+		expect(isContextOverflow(message, model.contextWindow)).toBe(true);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(store.get("overflow")).toBeUndefined();
+	});
+
+	it("keeps a metered reply that repeats the overflow notice as a normal answer", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime } = setup(undefined, "yolo", store);
+		const first = await turn(runtime, [user("hello")], "overflow-metered");
+		const message = await turn(runtime, [user("hello"), first, user("overflow reply metered", 2)], "overflow-metered");
+		expect(message.stopReason).toBe("stop");
+		expect(message.content).toEqual([expect.objectContaining({ type: "text",
+			text: expect.stringMatching(/^The input token count exceeds the maximum number of tokens allowed/u) })]);
+		expect(isContextOverflow(message, model.contextWindow)).toBe(false);
+		expect((await runtime.snapshot()).bindings).toBe(1);
+		expect(store.get("overflow-metered")?.messageCount).toBe(3);
 	});
 
 	it("leaves a normal reply that quotes the wording untouched", async () => {

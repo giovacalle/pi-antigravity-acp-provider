@@ -29,7 +29,7 @@ import {
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
 import { providerAcpDirectory, providerAcpEnvironment } from "./acp/credential-storage.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
-import { quotaExhaustion } from "./acp/quota.js";
+import { contextOverflow, quotaExhaustion } from "./acp/quota.js";
 import { confirmsPermissionMode, permissionModeId, unsupportedPermissionMode } from "./acp/permission-policy.js";
 import { canonicalJson } from "./acp/runtime-manifest.js";
 import { elicitationForm, elicitationResult, questionHistory, type QuestionForm } from "./acp/elicitation.js";
@@ -771,10 +771,11 @@ export class AntigravityRuntime {
 				if (binding.abortRequested) throw abortError();
 				const usage = usageFromPrompt(response, model);
 				this.metrics.record(response, usage);
-				// agy reports exhaustion as an ordinary reply; fail it before the turn is persisted.
-				const quota = usage.totalTokens === 0 || response.stopReason === "refusal"
-					? quotaExhaustion(activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join(""))
-					: undefined;
+				// agy reports exhaustion and overflow as ordinary replies; fail them before the turn is persisted.
+				const reply = activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join("");
+				// Only a reply with no inference usage, or a refusal, can be the server's notice rather than a model answer.
+				const rejected = usage.totalTokens === 0 || response.stopReason === "refusal";
+				const quota = rejected ? quotaExhaustion(reply) : undefined;
 				if (quota) {
 					throw new AntigravityAcpError("quota",
 						`Antigravity quota exceeded for ${binding.modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`,
@@ -786,6 +787,8 @@ export class AntigravityRuntime {
 							},
 						});
 				}
+				const overflow = rejected ? contextOverflow(reply) : undefined;
+				if (overflow) throw new AntigravityAcpError("overflow", overflow);
 				if (binding.contextUsed !== undefined) {
 					// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,
 					// only the latest context size is known, not its cache split; metrics above keep billed totals.
@@ -822,9 +825,14 @@ export class AntigravityRuntime {
 					this.commitProgress(binding, (binding.writer ?? writer).message);
 				}
 				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
+				const refused = error instanceof AntigravityAcpError && (error.code === "quota" || error.code === "overflow");
 				// Evict closing connections before failing the stream can wake a retry.
-				if (isConnectionDead(binding.connection)) await this.dropBinding(key, binding);
+				if (!refused && isConnectionDead(binding.connection)) await this.dropBinding(key, binding);
 				binding.writer?.fail(error, isAbort(error));
+				// agy keeps a refused prompt in its session while Pi does not count it as seen, so a retry on that
+				// session would append the unseen tail again; rebuild the next turn from Pi history instead.
+				// Closing first would fail the stream with a generic error. A retry waits for this turn's queue.
+				if (refused) await this.dropBinding(key, binding, true);
 				throw error;
 			} finally {
 				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
