@@ -26,7 +26,8 @@ import {
 	removeConversation,
 	type AntigravityAuthHealth,
 } from "./acp/antigravity.js";
-import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
+import { AntigravityAcpConnection, type AntigravityConnectionHandlers, type AntigravityConnectionOptions } from "./acp/connection.js";
+import { AcpConnectionPool, type ConnectionLease, type OpenedConnection } from "./acp/connection-pool.js";
 import { providerAcpDirectory, providerAcpEnvironment } from "./acp/credential-storage.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { contextOverflow, quotaExhaustion } from "./acp/quota.js";
@@ -56,7 +57,12 @@ import {
 	type ToolOmission,
 	type PiToolInvocation,
 } from "./mcp/bridge.js";
-import { resolveUtilityCwd, type PermissionMode, type ToolActivityMode } from "./config.js";
+import {
+	DEFAULT_MAX_SESSIONS_PER_PROCESS,
+	resolveUtilityCwd,
+	type PermissionMode,
+	type ToolActivityMode,
+} from "./config.js";
 import { resolveAcpModelId } from "./models.js";
 import { type PromptParts, buildPromptParts, currentSystemInstructions } from "./stream/context.js";
 import { PiEventWriter } from "./stream/pi-events.js";
@@ -67,6 +73,10 @@ const PERMISSION_TIMEOUT_MS = 120_000;
 const TOOL_BATCH_MS = 100;
 const QUOTA_CACHE_MS = 60_000;
 const QUOTA_TIMEOUT_MS = 30_000;
+// agy keeps every session's harness (~140 MB) until its process exits; measured on agy 1.4.3,
+// a process that has set up 6 sessions holds about 1.13 GB, so it is retired then, whatever
+// maxSessionsPerProcess allows; a lower cap only limits how many of those 6 are live at once.
+const RECYCLE_AFTER_SESSIONS = 6;
 
 type AntigravityModel = Model<"antigravity-acp">;
 
@@ -90,6 +100,8 @@ interface Binding {
 	credentialId: string;
 	cwd: string;
 	connection: AntigravityAcpConnection;
+	/** Set when the connection is a shared process from the pool. */
+	lease: ConnectionLease | undefined;
 	initialize: InitializeResponse;
 	session: AcpNewSessionResponse;
 	mode: PermissionMode;
@@ -143,6 +155,9 @@ export interface AntigravityRuntimeOptions {
 	maxBindings?: number;
 	idleMs?: number;
 	toolActivityMode?: ToolActivityMode;
+	/** Share one ACP process per account between concurrent sessions. */
+	sharedProcess?: boolean;
+	maxSessionsPerProcess?: number;
 }
 
 export interface RuntimeSnapshot {
@@ -203,6 +218,8 @@ export class AntigravityRuntime {
 	private toolActivityMode: ToolActivityMode;
 	private quotaCache: { credentialId: string; snapshot: AntigravityQuotaSnapshot } | undefined;
 	private quotaInFlight: { epoch: number; credentialId: string; snapshot: Promise<AntigravityQuotaSnapshot> } | undefined;
+	private readonly pool: AcpConnectionPool | undefined;
+	private readonly maxSessionsPerProcess: number;
 
 	constructor(
 		connectionFactory?: AntigravityConnectionFactory,
@@ -217,6 +234,15 @@ export class AntigravityRuntime {
 		this.sessionStore = sessionStore ?? (this.ensureAgent ? new AcpSessionStore() : undefined);
 		this.maxBindings = positiveInt(options?.maxBindings ?? process.env.PI_ANTIGRAVITY_MAX_BINDINGS, DEFAULT_MAX_BINDINGS, 1);
 		this.idleMs = positiveInt(options?.idleMs ?? process.env.PI_ANTIGRAVITY_BINDING_IDLE_MS, DEFAULT_BINDING_IDLE_MS, 1);
+		this.maxSessionsPerProcess = options?.maxSessionsPerProcess ?? DEFAULT_MAX_SESSIONS_PER_PROCESS;
+		// An empty shared process closes after the same idle window as a binding.
+		this.pool = options?.sharedProcess
+			? new AcpConnectionPool({
+				maxSessionsPerProcess: this.maxSessionsPerProcess,
+				recycleAfterSessions: RECYCLE_AFTER_SESSIONS,
+				idleTtlMs: this.idleMs,
+			})
+			: undefined;
 	}
 
 	stream(model: AntigravityModel, context: Context, options: SimpleStreamOptions = {}): PiEventWriter {
@@ -587,6 +613,8 @@ export class AntigravityRuntime {
 
 	private async closeBindings(): Promise<void> {
 		this.bindingEpoch += 1;
+		// Forgotten first, so late lease releases are no-ops; the connections close below.
+		this.pool?.closeAll();
 		const pending = [...this.bindings.values()];
 		this.bindings.clear();
 		for (const binding of this.resolvedBindings) {
@@ -638,7 +666,7 @@ export class AntigravityRuntime {
 				await this.invalidateBinding(binding);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
-			} else if (isConnectionDead(binding.connection)) {
+			} else if (isBindingDead(binding)) {
 				await this.dropBinding(key, binding, false);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
@@ -768,7 +796,7 @@ export class AntigravityRuntime {
 					await this.invalidateBinding(binding);
 					throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
 				}
-				if (isConnectionDead(binding.connection)) {
+				if (isBindingDead(binding)) {
 					await this.dropBinding(key, binding, false);
 					throw new AntigravityAcpError("process_exit", "Antigravity ACP connection closed before prompting");
 				}
@@ -853,7 +881,8 @@ export class AntigravityRuntime {
 				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
 				const refused = error instanceof AntigravityAcpError && (error.code === "quota" || error.code === "overflow");
 				// Evict closing connections before failing the stream can wake a retry.
-				if (!refused && isConnectionDead(binding.connection)) await this.dropBinding(key, binding);
+				// A lost shared session keeps its saved record; the next turn restores it on another process.
+				if (!refused && isBindingDead(binding)) await this.dropBinding(key, binding);
 				binding.writer?.fail(error, isAbort(error));
 				// agy keeps a refused prompt in its session while Pi does not count it as seen, so a retry on that
 				// session would append the unseen tail again; rebuild the next turn from Pi history instead.
@@ -893,7 +922,9 @@ export class AntigravityRuntime {
 			abortTurn(binding);
 			void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
 			killTimer = setTimeout(() => {
-				if (binding.turnCompletion === completion) void binding.connection.close();
+				if (binding.turnCompletion !== completion) return;
+				if (binding.lease) binding.connection.abandonSession(binding.session.sessionId, abortError());
+				else void binding.connection.close();
 			}, 1_500);
 			killTimer.unref?.();
 		};
@@ -942,7 +973,7 @@ export class AntigravityRuntime {
 				await this.invalidateBinding(resolved);
 				continue;
 			}
-			if (!isConnectionDead(resolved.connection)) {
+			if (!isBindingDead(resolved)) {
 				this.touchBinding(resolved);
 				return resolved;
 			}
@@ -978,18 +1009,20 @@ export class AntigravityRuntime {
 		let bridge: PiMcpBridge | undefined;
 		const epoch = this.bindingEpoch;
 		const sessionEpoch = this.sessionEpoch(key);
-		const connection = this.createConnection({
-			cwd,
-			handlers: {
-				onUpdate: (notification) => this.consumeUpdate(binding, notification),
-				onPermission: (request) => this.requestPermission(binding, request),
-				onElicitation: (request) => this.requestElicitation(binding, request),
-			},
-		}, apiKey);
+		const handlers: AntigravityConnectionHandlers = {
+			onUpdate: (notification) => this.consumeUpdate(binding, notification),
+			onPermission: (request) => this.requestPermission(binding, request),
+			onElicitation: (request) => this.requestElicitation(binding, request),
+		};
+		const saved = piSessionId ? this.sessionStore?.get(piSessionId) : undefined;
+		// One shared process per account; a process that abandoned the saved session cannot restore it.
+		const lease = await this.pool?.acquire(credentialId, () => this.openShared(apiKey), signal,
+			(candidate) => saved !== undefined && candidate.isSessionLost(saved.acpSessionId));
+		const connection = lease?.connection ?? this.createConnection({ cwd, handlers }, apiKey);
 		try {
-			const initialize = await connection.initialize(signal);
+			const initialize = lease?.initialize ?? await connection.initialize(signal);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
-			await authenticateForCredential(connection, initialize, apiKey, signal);
+			if (!lease) await authenticateForCredential(connection, initialize, apiKey, signal);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const omittedTools = initialize.agentCapabilities?.mcpCapabilities?.http === true
 				? planToolProjection(tools)
@@ -999,15 +1032,18 @@ export class AntigravityRuntime {
 				bridge = new PiMcpBridge({
 					tools,
 					onCall: (invocation) => this.requestPiTool(binding, invocation),
+					// Distinct per Pi session, so sessions sharing a process never share a server name.
+					...(lease ? { serverName: `pi-bridge-${createHash("sha256").update(key).digest("hex").slice(0, 8)}` } : {}),
 				});
 				mcpServer = await bridge.start();
 			}
 			const mcpServers = mcpServer ? [mcpServer] : [];
-			const saved = piSessionId ? this.sessionStore?.get(piSessionId) : undefined;
 			let session: AcpNewSessionResponse | undefined;
 			let restored = false;
 			const meta = sessionMeta(mcpServer?.name);
 			if (saved?.cwd === cwd && saved.credentialId === credentialId) {
+				// Registered before restoring, so a load's history replay is not counted as unknown traffic.
+				const unregister = lease?.register(saved.acpSessionId, handlers);
 				if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
 					try {
 						const resumed = await connection.resumeSession(saved.acpSessionId, cwd, mcpServers, signal, meta);
@@ -1026,8 +1062,12 @@ export class AntigravityRuntime {
 						this.sessionStore?.remove(saved.piSessionId);
 					}
 				}
+				if (!session) unregister?.();
 			}
-			session ??= await connection.newSession(cwd, signal, mcpServers, meta);
+			if (!session) {
+				session = await connection.newSession(cwd, signal, mcpServers, meta);
+				lease?.register(session.sessionId, handlers);
+			}
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const mode = this.permissionMode;
 			const modeId = permissionModeId(session, mode);
@@ -1048,6 +1088,7 @@ export class AntigravityRuntime {
 				credentialId,
 				cwd,
 				connection,
+				lease,
 				initialize,
 				session,
 				mode,
@@ -1092,7 +1133,25 @@ export class AntigravityRuntime {
 			}).catch(() => undefined);
 			return createdBinding;
 		} catch (error) {
-			await Promise.allSettled([connection.close(), bridge?.close() ?? Promise.resolve()]);
+			lease?.release();
+			await Promise.allSettled([lease ? Promise.resolve() : connection.close(), bridge?.close() ?? Promise.resolve()]);
+			throw error;
+		}
+	}
+
+	/** Async, so a synchronous createConnection failure rejects the pool's shared open. */
+	private async openShared(apiKey: string | undefined): Promise<OpenedConnection> {
+		// Each session's workspace travels on session/new|load|resume; the process cwd is only inherited.
+		// The elicitation handler is set now so initialize advertises form elicitation;
+		// the pool replaces it with per-session routing once the process is open.
+		const connection = this.createConnection({ cwd: process.cwd(), sessionScopedFaults: true,
+			handlers: { onElicitation: () => Promise.resolve({ action: "cancel" }) } }, apiKey);
+		try {
+			const initialize = await connection.initialize();
+			await authenticateForCredential(connection, initialize, apiKey);
+			return { connection, initialize };
+		} catch (error) {
+			await connection.close();
 			throw error;
 		}
 	}
@@ -1247,7 +1306,17 @@ export class AntigravityRuntime {
 		}
 		cancelPermission(binding);
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
-		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
+		await Promise.allSettled([this.closeBindingConnection(binding), binding.bridge?.close() ?? Promise.resolve()]);
+	}
+
+	/** A shared process outlives its bindings; a turn still running there is abandoned instead. */
+	private async closeBindingConnection(binding: Binding): Promise<void> {
+		if (!binding.lease) {
+			await binding.connection.close();
+			return;
+		}
+		if (binding.turnCompletion) binding.connection.abandonSession(binding.session.sessionId);
+		binding.lease.release();
 	}
 
 	private touchBinding(binding: Binding): void {
@@ -1591,6 +1660,11 @@ async function raceAuthentication<T>(
 
 function isConnectionDead(connection: AntigravityAcpConnection): boolean {
 	return connection.closed === true || !connection.process.alive;
+}
+
+// A shared process can outlive a session it abandoned; that session is restored elsewhere.
+function isBindingDead(binding: Binding): boolean {
+	return isConnectionDead(binding.connection) || binding.connection.isSessionLost(binding.session.sessionId);
 }
 
 function isAbort(error: unknown): boolean {

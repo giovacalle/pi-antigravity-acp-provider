@@ -19,6 +19,7 @@ import {
 const directories: string[] = [];
 const originalPiCodingAgentDir = process.env.PI_CODING_AGENT_DIR;
 const defaultToolSettings = { nativeWorkflows: false, disabledTools: [] };
+const defaultProcessSettings = { sharedProcess: false, maxSessionsPerProcess: 4 };
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -35,11 +36,11 @@ describe("permission configuration", () => {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-config-"));
 		directories.push(directory);
 		const file = path.join(directory, "nested", "config.json");
-		expect(loadConfig(file)).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
+		expect(loadConfig(file)).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings, ...defaultProcessSettings });
 		saveRuntimeUpdateMode("notify", file);
 		savePermissionMode("auto_edit", file);
 		saveToolActivityMode("off", file);
-		expect(loadConfig(file)).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "off", ...defaultToolSettings });
+		expect(loadConfig(file)).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "off", ...defaultToolSettings, ...defaultProcessSettings });
 	});
 
 	it("requires an explicit native workflow opt-in and preserves it when saving other settings", () => {
@@ -119,9 +120,9 @@ describe("permission configuration", () => {
 		expect(resolveConfigRoot()).toBe(path.join(customAgentDir, "antigravity-acp-provider"));
 		expect(resolveConfigPath()).toBe(path.join(customAgentDir, "antigravity-acp-provider", "config.json"));
 
-		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
+		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings, ...defaultProcessSettings });
 		savePermissionMode("default");
-		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
+		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings, ...defaultProcessSettings });
 
 		const configFile = path.join(customAgentDir, "antigravity-acp-provider", "config.json");
 		expect(fs.existsSync(configFile)).toBe(true);
@@ -158,7 +159,7 @@ describe("permission configuration", () => {
 			JSON.stringify({ permissions: "auto_edit", runtimeUpdates: "manual" }),
 		);
 
-		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "manual", toolActivity: "compact", ...defaultToolSettings });
+		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "manual", toolActivity: "compact", ...defaultToolSettings, ...defaultProcessSettings });
 		const targetFile = path.join(fakeHome, ".pi", "agent", "antigravity-acp-provider", "config.json");
 		expect(fs.existsSync(targetFile)).toBe(true);
 	});
@@ -179,13 +180,27 @@ describe("permission configuration", () => {
 		directories.push(customAgentDir);
 		process.env.PI_CODING_AGENT_DIR = customAgentDir;
 
-		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "compact", ...defaultToolSettings });
+		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "compact", ...defaultToolSettings, ...defaultProcessSettings });
 		const targetFile = path.join(customAgentDir, "antigravity-acp-provider", "config.json");
 		expect(fs.existsSync(targetFile)).toBe(true);
 		expect(fs.readFileSync(path.join(defaultAntigravityDir, "config.json"), "utf8")).toBe(
 			JSON.stringify({ permissions: "auto_edit", runtimeUpdates: "notify" }),
 		);
 		if (process.platform !== "win32") expect(fs.statSync(targetFile).mode & 0o777).toBe(0o600);
+	});
+
+	it("reads the shared process options, where invalid values use the defaults", () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-config-"));
+		directories.push(directory);
+		const file = path.join(directory, "config.json");
+		fs.writeFileSync(file, JSON.stringify({ sharedProcess: true, maxSessionsPerProcess: 2 }));
+		expect(loadConfig(file)).toMatchObject({ sharedProcess: true, maxSessionsPerProcess: 2 });
+		saveRuntimeUpdateMode("manual", file);
+		expect(loadConfig(file)).toMatchObject({ sharedProcess: true, maxSessionsPerProcess: 2 });
+		for (const invalid of [0, -1, 2.5, "2"]) {
+			fs.writeFileSync(file, JSON.stringify({ sharedProcess: "true", maxSessionsPerProcess: invalid }));
+			expect(loadConfig(file)).toMatchObject({ sharedProcess: false, maxSessionsPerProcess: 4 });
+		}
 	});
 
 	it("does not overwrite an existing custom profile or copy saved sessions", () => {
@@ -201,10 +216,10 @@ describe("permission configuration", () => {
 		fs.mkdirSync(path.dirname(target), { recursive: true });
 		const existing = JSON.stringify({ permissions: "default", runtimeUpdates: "manual" });
 		fs.writeFileSync(target, existing);
-		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "manual", toolActivity: "compact", ...defaultToolSettings });
+		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "manual", toolActivity: "compact", ...defaultToolSettings, ...defaultProcessSettings });
 		expect(fs.readFileSync(target, "utf8")).toBe(existing);
 		fs.unlinkSync(target);
-		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings });
+		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", ...defaultToolSettings, ...defaultProcessSettings });
 		expect(fs.existsSync(path.join(path.dirname(target), "sessions.json"))).toBe(false);
 		expect(fs.existsSync(path.join(source, "sessions.json"))).toBe(true);
 	});
