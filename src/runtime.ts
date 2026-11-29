@@ -27,7 +27,12 @@ import {
 	type AntigravityAuthHealth,
 } from "./acp/antigravity.js";
 import { AntigravityAcpConnection, type AntigravityConnectionHandlers, type AntigravityConnectionOptions } from "./acp/connection.js";
-import { AcpConnectionPool, type ConnectionLease, type OpenedConnection } from "./acp/connection-pool.js";
+import {
+	AcpConnectionPool,
+	type ConnectionLease,
+	type OpenedConnection,
+	type PooledProcessSnapshot,
+} from "./acp/connection-pool.js";
 import { providerAcpDirectory, providerAcpEnvironment } from "./acp/credential-storage.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { contextOverflow, quotaExhaustion } from "./acp/quota.js";
@@ -164,6 +169,9 @@ export interface RuntimeSnapshot {
 	bindings: number;
 	permissionMode: PermissionMode;
 	toolActivityMode: ToolActivityMode;
+	sharedProcess: boolean;
+	maxSessionsPerProcess: number;
+	sharedProcesses: PooledProcessSnapshot[];
 	metrics: ReturnType<RuntimeMetrics["snapshot"]>;
 	processes: Array<{
 		key: string;
@@ -562,6 +570,9 @@ export class AntigravityRuntime {
 			bindings: processes.length,
 			permissionMode: this.permissionMode,
 			toolActivityMode: this.toolActivityMode,
+			sharedProcess: this.pool !== undefined,
+			maxSessionsPerProcess: this.maxSessionsPerProcess,
+			sharedProcesses: this.pool?.snapshot() ?? [],
 			metrics: this.metrics.snapshot(),
 			processes,
 		};
