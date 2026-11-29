@@ -635,4 +635,38 @@ describe("session-scoped faults", () => {
 			await connection.close();
 		}
 	});
+
+	// stderr is process-wide, so a 429 retry cannot be attributed while two turns run.
+	it("does not blame a 429 stall on another session prompting at the same time", async () => {
+		const { connection, prompt } = open({ sessionScopedFaults: true, livenessTimeoutMs: 300, promptIdleTimeoutMs: 800,
+			args: [fakeAgent, "resource-exhausted"], env: { ...process.env, FAKE_RETRY_STEP_MS: "20" } });
+		try {
+			const a = (await connection.newSession(process.cwd())).sessionId;
+			const b = (await connection.newSession(process.cwd())).sessionId;
+			const quiet = prompt(b, "ignore cancel").catch((error: unknown) => error);
+			const stalled = prompt(a, "Reply with exactly: PONG").catch((error: unknown) => error);
+			expect(await quiet).toMatchObject({ code: "timeout", message: expect.stringContaining("no progress for 800ms") });
+			expect(await stalled).toMatchObject({ code: "timeout" });
+			expect(connection.process.alive).toBe(true);
+		} finally {
+			await connection.close();
+		}
+	});
+
+	it("does not blame the 429 retries of an abandoned turn on the next session that prompts", async () => {
+		const { connection, prompt } = open({ sessionScopedFaults: true, livenessTimeoutMs: 300, promptIdleTimeoutMs: 800,
+			args: [fakeAgent, "resource-exhausted"], env: { ...process.env, FAKE_RETRY_STEP_MS: "20" } });
+		try {
+			const a = (await connection.newSession(process.cwd())).sessionId;
+			const b = (await connection.newSession(process.cwd())).sessionId;
+			expect(await prompt(a, "Reply with exactly: PONG").catch((error: unknown) => error)).toMatchObject({ code: "quota" });
+			// agy keeps retrying the abandoned turn and ignores its cancel.
+			expect(await prompt(b, "ignore cancel").catch((error: unknown) => error))
+				.toMatchObject({ code: "timeout", message: expect.stringContaining("no progress for 800ms") });
+			expect(connection.isSessionLost(b)).toBe(true);
+			expect(connection.process.alive).toBe(true);
+		} finally {
+			await connection.close();
+		}
+	});
 });

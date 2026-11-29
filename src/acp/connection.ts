@@ -79,6 +79,8 @@ export class AntigravityAcpConnection {
 	private readonly livenessTimeoutMs: number;
 	private readonly lostSessions = new Set<string>();
 	private readonly stalls = new Map<string, (error: Error) => void>();
+	/** Sessions whose `session/prompt` agy has not answered yet, abandoned ones included. */
+	private readonly runningTurns = new Set<string>();
 	private livenessCheck: Promise<void> | undefined;
 	private handlers: AntigravityConnectionHandlers;
 	private closePromise?: Promise<void>;
@@ -110,6 +112,9 @@ export class AntigravityAcpConnection {
 		this.diagnostics.spawn();
 		this.process.onStderrLine((line) => {
 			this.diagnostics.stderr(line);
+			// stderr does not name the session: with scoped faults, count 429 retries only while one
+			// turn runs, and otherwise leave each stalled session to its own idle watchdog.
+			if (this.sessionScopedFaults && this.runningTurns.size > 1) return;
 			for (const tracker of this.exhaustion.values()) tracker.noteStderrLine(line);
 		});
 		let rejectProtocolFailure!: (error: Error) => void;
@@ -583,9 +588,12 @@ export class AntigravityAcpConnection {
 		this.stalls.set(request.sessionId, rejectStall);
 		this.exhaustion.set(request.sessionId, exhaustion);
 		watchdog.arm();
+		this.runningTurns.add(request.sessionId);
 		try {
 			return await this.diagnostics.operation("session/prompt", () => Promise.race([
-				this.connection.agent.request(methods.agent.session.prompt, request).catch((error: unknown) => { throw classifyError(error); }),
+				this.connection.agent.request(methods.agent.session.prompt, request)
+					.finally(() => this.runningTurns.delete(request.sessionId))
+					.catch((error: unknown) => { throw classifyError(error); }),
 				this.protocolFailure, this.processFailure, stalled,
 			]));
 		} finally {
