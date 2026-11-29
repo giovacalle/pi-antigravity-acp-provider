@@ -248,6 +248,11 @@ for await (const line of rl) {
 		});
 	} else if (method === "session/resume" || method === "session/load") {
 		const session = state(params.sessionId);
+		// agy replays the restored conversation as updates before it answers.
+		if (scenario === "replay-on-restore") {
+			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
+				update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hello" } } } });
+		}
 		send({
 			jsonrpc: "2.0",
 			id,
