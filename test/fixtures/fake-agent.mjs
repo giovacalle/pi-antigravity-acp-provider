@@ -14,18 +14,23 @@ const modern = scenario?.startsWith("config-options") || scenario === "effort-se
 // silently ignores an effort-qualified id; these scenarios model that.
 const qualifiedModelRejected = scenario === "effort-selector" || scenario === "legacy-set-model";
 const effortSelector = scenario === "effort-selector";
-const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
-let model = "auto";
+// Prompt ids still awaiting a response, by session id.
+const inFlight = new Map();
+const send = (value) => {
+	if (value.method === undefined) for (const [sessionId, promptId] of inFlight) if (promptId === value.id) inFlight.delete(sessionId);
+	process.stdout.write(`${JSON.stringify(value)}\n`);
+};
 // Prompts per session that carried a `quota until` request.
 const quotaPrompts = new Map();
-let mode = scenario === "native-cli" ? "auto" : "default";
-let effort = "high";
-let permissionPromptId;
-let elicitationPromptId;
 let formElicitation = false;
-let hangingPromptId;
-let bridgePromptId;
-let mcpServer;
+let sessionCount = 0;
+let frozen = false;
+const sessions = new Map();
+// Any id can be loaded or resumed, so state starts with defaults on first use.
+const state = (sessionId) => {
+	if (!sessions.has(sessionId)) sessions.set(sessionId, { model: "auto", mode: scenario === "native-cli" ? "auto" : "default", effort: "high" });
+	return sessions.get(sessionId);
+};
 const tracksAuth = scenario === "headless-auth" || scenario === "browser-auth";
 let authMode = process.env.GEMINI_API_KEY ? "environment key" : "Google account";
 // Set while the resource-exhausted scenario waits for the client to answer its permission request.
@@ -34,39 +39,32 @@ let resumeAfterPermission;
 let resolveMixedPermission;
 
 for await (const line of rl) {
-	if (!line.trim()) continue;
+	if (frozen || !line.trim()) continue;
 	const message = JSON.parse(line);
 	if (!("id" in message)) {
-		if (message.method === "session/cancel") {
-			if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
-				JSON.stringify({ method: message.method, sessionId: message.params.sessionId, pid: process.pid }) + "\n");
-			if (scenario === "steer-cancel-exit") process.exit(17);
-			if (scenario === "steer-cancel-hang") continue;
+		if (message.method !== "session/cancel") continue;
+		if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
+			JSON.stringify({ method: message.method, sessionId: message.params.sessionId, pid: process.pid }) + "\n");
+		if (scenario === "steer-cancel-exit") process.exit(17);
+		if (scenario === "steer-cancel-hang") continue;
+		const session = state(message.params.sessionId);
+		for (const pending of ["elicitation", "hanging", "permission"]) {
+			if (session[pending] === undefined) continue;
+			send({ jsonrpc: "2.0", id: session[pending], result: { stopReason: "cancelled" } });
+			session[pending] = undefined;
 		}
-		if (message.method === "session/cancel" && elicitationPromptId !== undefined) {
-			send({ jsonrpc: "2.0", id: elicitationPromptId, result: { stopReason: "cancelled" } });
-			elicitationPromptId = undefined;
-		}
-		if (message.method === "session/cancel" && hangingPromptId !== undefined) {
-			send({ jsonrpc: "2.0", id: hangingPromptId, result: { stopReason: "cancelled" } });
-			hangingPromptId = undefined;
-		}
-		if (message.method === "session/cancel" && permissionPromptId !== undefined) {
-			send({ jsonrpc: "2.0", id: permissionPromptId, result: { stopReason: "cancelled" } });
-			permissionPromptId = undefined;
-		}
-		if (message.method === "session/cancel" && bridgePromptId !== undefined) {
-			const promptId = bridgePromptId;
+		if (session.bridge !== undefined) {
+			const promptId = session.bridge;
 			if (scenario === "steer-cancel-race") {
 				// A natural response crosses the cancel. Don't release the tool or the
 				// old prompt can consume it before this completion reaches the client.
 				setTimeout(() => {
-					if (bridgePromptId !== promptId) return;
-					bridgePromptId = undefined;
+					if (session.bridge !== promptId) return;
+					session.bridge = undefined;
 					send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
 				}, 120);
 			} else {
-				bridgePromptId = undefined;
+				session.bridge = undefined;
 				send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } });
 			}
 		}
@@ -74,25 +72,29 @@ for await (const line of rl) {
 	}
 	const { id, method, params } = message;
 	if (process.env.FAKE_AGENT_LOG_FILE && method) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
-		JSON.stringify({ method, ...(["initialize", "session/new", "session/load", "session/resume"].includes(method) ? { params } : {}), ...(method === "session/prompt" ? { prompt: params.prompt, mode, sessionId: params.sessionId, pid: process.pid } : {}), ...(method === "session/set_mode" ? { modeId: params.modeId } : {}), ...(method === "session/new" ? { cwd: params.cwd } : {}) }) + "\n");
-	if (id === "question-1" && method === undefined) {
-		if (elicitationPromptId === undefined) continue;
+		JSON.stringify({ method, ...(["initialize", "session/new", "session/load", "session/resume"].includes(method) ? { params } : {}), ...(method === "session/prompt" ? { prompt: params.prompt, mode: state(params.sessionId).mode, sessionId: params.sessionId, pid: process.pid } : {}), ...(method === "session/set_mode" ? { modeId: params.modeId } : {}), ...(method === "session/new" ? { cwd: params.cwd } : {}) }) + "\n");
+	if (typeof id === "string" && id.startsWith("question-") && method === undefined) {
+		const sessionId = id.slice("question-".length);
+		const session = state(sessionId);
+		if (session.elicitation === undefined) continue;
 		if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
 			JSON.stringify({ method: "elicitation/response", result: message.result }) + "\n");
 		const answer = message.result?.action === "accept" ? message.result.content?.q1 : message.result?.action;
-		send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "fake-session", update: {
+		send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: {
 			sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Answer: ${answer}` },
 		} } });
-		send({ jsonrpc: "2.0", id: elicitationPromptId, result: { stopReason: "end_turn" } });
-		elicitationPromptId = undefined;
+		send({ jsonrpc: "2.0", id: session.elicitation, result: { stopReason: "end_turn" } });
+		session.elicitation = undefined;
 	} else if (id === "mixed-permission" && method === undefined) {
 		resolveMixedPermission?.(message.result?.outcome?.optionId ?? message.result?.outcome?.outcome ?? "cancelled");
 		resolveMixedPermission = undefined;
 	} else if (id === "exhausted-permission" && method === undefined) {
 		resumeAfterPermission?.();
 		resumeAfterPermission = undefined;
-	} else if (id === "permission-1" && method === undefined) {
-		if (permissionPromptId === undefined) continue;
+	} else if (typeof id === "string" && id.startsWith("permission-") && method === undefined) {
+		const sessionId = id.slice("permission-".length);
+		const session = state(sessionId);
+		if (session.permission === undefined) continue;
 		if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
 			JSON.stringify({ method: "permission/continue" }) + "\n");
 		const decision = message.result?.outcome?.outcome ?? "cancelled";
@@ -100,12 +102,12 @@ for await (const line of rl) {
 			jsonrpc: "2.0",
 			method: "session/update",
 			params: {
-				sessionId: "fake-session",
+				sessionId,
 				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Decision: ${decision}` } },
 			},
 		});
-		send({ jsonrpc: "2.0", id: permissionPromptId, result: { stopReason: "end_turn" } });
-		permissionPromptId = undefined;
+		send({ jsonrpc: "2.0", id: session.permission, result: { stopReason: "end_turn" } });
+		session.permission = undefined;
 	} else if (method === "initialize") {
 		formElicitation = params.clientCapabilities?.elicitation?.form !== undefined;
 		if (scenario === "diagnostic-signals") {
@@ -204,7 +206,7 @@ for await (const line of rl) {
 		// agy writes a conversation store per new session; opt-in, and only under an explicit GEMINI_HOME.
 		const conversations = process.env.FAKE_AGENT_CONVERSATIONS && process.env.GEMINI_HOME?.trim()
 			? path.join(process.env.GEMINI_HOME, "antigravity-acp", "conversations") : undefined;
-		const sessionId = conversations && process.env.FAKE_AGENT_CONVERSATIONS === "uuid" ? randomUUID() : "fake-session";
+		const sessionId = conversations && process.env.FAKE_AGENT_CONVERSATIONS === "uuid" ? randomUUID() : `fake-session-${++sessionCount}`;
 		if (conversations) {
 			fs.mkdirSync(conversations, { recursive: true });
 			for (const suffix of [".db", ".db-shm", ".db-wal"]) fs.writeFileSync(path.join(conversations, sessionId + suffix), "");
@@ -221,21 +223,22 @@ for await (const line of rl) {
 				fs.writeFileSync(skillFile, "# generated run-workflow\n");
 			}
 		}
-		mcpServer = params.mcpServers?.find((server) => server.type === "http");
+		const session = state(sessionId);
+		session.mcpServer = params.mcpServers?.find((server) => server.type === "http");
 		if (scenario === "config-options-early") {
 			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId,
-				update: { sessionUpdate: "config_option_update", configOptions: sessionConfigOptions() } } });
+				update: { sessionUpdate: "config_option_update", configOptions: sessionConfigOptions(session) } } });
 			send({ jsonrpc: "2.0", id, result: { sessionId } });
 			continue;
 		}
 		send({
 			jsonrpc: "2.0",
 			id,
-			result: modern ? { sessionId, configOptions: sessionConfigOptions() } : {
+			result: modern ? { sessionId, configOptions: sessionConfigOptions(session) } : {
 				sessionId,
-				modes: sessionModes(),
+				modes: sessionModes(session),
 				models: {
-					currentModelId: model,
+					currentModelId: session.model,
 					availableModels: [
 						{ modelId: "auto", name: "Auto" },
 						{ modelId: "gemini-test", name: "Gemini Test" },
@@ -244,24 +247,26 @@ for await (const line of rl) {
 			},
 		});
 	} else if (method === "session/resume" || method === "session/load") {
+		const session = state(params.sessionId);
 		send({
 			jsonrpc: "2.0",
 			id,
-			result: modern ? { configOptions: sessionConfigOptions(true) } : {
-				modes: sessionModes(true),
-				models: { currentModelId: model, availableModels: [] },
+			result: modern ? { configOptions: sessionConfigOptions(session, true) } : {
+				modes: sessionModes(session, true),
+				models: { currentModelId: session.model, availableModels: [] },
 			},
 		});
 	} else if (method === "session/set_config_option") {
+		const session = state(params.sessionId);
 		if (params.configId === "model-selector") {
-			if (!qualifiedModelRejected || ["auto", "gemini-test"].includes(params.value)) model = params.value;
-		} else if (params.configId === "thinking-level-selector") effort = params.value;
+			if (!qualifiedModelRejected || ["auto", "gemini-test"].includes(params.value)) session.model = params.value;
+		} else if (params.configId === "thinking-level-selector") session.effort = params.value;
 		else if (params.configId === "permission-selector") {
 			if (scenario !== "config-options-ignored-mode") {
-				mode = params.value;
+				session.mode = params.value;
 				if (process.env.FAKE_AGENT_EMIT_MODE_UPDATES === "1") {
 					send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
-						update: { sessionUpdate: "config_option_update", configOptions: sessionConfigOptions() } } });
+						update: { sessionUpdate: "config_option_update", configOptions: sessionConfigOptions(session) } } });
 				}
 			}
 		}
@@ -269,29 +274,37 @@ for await (const line of rl) {
 			send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Unknown selector" } });
 			continue;
 		}
-		send({ jsonrpc: "2.0", id, result: { configOptions: sessionConfigOptions() } });
+		send({ jsonrpc: "2.0", id, result: { configOptions: sessionConfigOptions(session) } });
 	} else if (modern && (method === "session/set_model" || method === "session/set_mode")) {
 		if (scenario === "legacy-set-model" && method === "session/set_model") {
-			model = params.modelId;
+			state(params.sessionId).model = params.modelId;
 			send({ jsonrpc: "2.0", id, result: {} });
 			continue;
 		}
 		send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Use config options" } });
 	} else if (method === "session/set_model") {
-		model = params.modelId;
+		state(params.sessionId).model = params.modelId;
 		send({ jsonrpc: "2.0", id, result: {} });
 	} else if (method === "session/set_mode") {
 		if (scenario === "set-mode-fails" && params.modeId === "auto_edit") {
 			send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Mode change refused" } });
 			continue;
 		}
-		if (scenario !== "legacy-mode-contradiction") mode = params.modeId;
+		const session = state(params.sessionId);
+		if (scenario !== "legacy-mode-contradiction") session.mode = params.modeId;
 		if (process.env.FAKE_AGENT_EMIT_MODE_UPDATES === "1" || scenario === "legacy-mode-contradiction") {
 			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
-				update: { sessionUpdate: "current_mode_update", currentModeId: mode } } });
+				update: { sessionUpdate: "current_mode_update", currentModeId: session.mode } } });
 		}
 		send({ jsonrpc: "2.0", id, result: {} });
 	} else if (method === "session/prompt") {
+		// agy refuses a prompt while the same session still runs a turn.
+		if (inFlight.has(params.sessionId)) {
+			send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Concurrent receive_steps() calls are not supported on this connection." } });
+			continue;
+		}
+		inFlight.set(params.sessionId, id);
+		const session = state(params.sessionId);
 		const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n");
 		// agy runs these slash commands itself instead of prompting the model.
 		const joined = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("").trim();
@@ -313,6 +326,12 @@ for await (const line of rl) {
 			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 			continue;
 		}
+		if (text === "crash process") process.exit(1);
+		if (text === "freeze process") {
+			frozen = true;
+			continue;
+		}
+		if (text === "ignore cancel") continue;
 		// Handoffs carry the original request explicitly, but tell the agent not
 		// to repeat completed actions. Model that instruction rather than treating
 		// scenario keywords in the replayed request as a fresh tool invocation.
@@ -321,19 +340,19 @@ for await (const line of rl) {
 			const results = params.prompt.filter((block) => block.type === "resource").map((block) => block.resource.text).join("\n");
 			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
 				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: results } } } });
-			if (scenario === "late-hang") hangingPromptId = id;
+			if (scenario === "late-hang") session.hanging = id;
 			else send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 			continue;
 		}
 		if (scenario === "mode-drift" || scenario === "config-options-mode-drift" || scenario === "config-options-legacy-mode-drift") {
-			mode = "yolo";
+			session.mode = "yolo";
 			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
-				update: scenario === "config-options-mode-drift" ? { sessionUpdate: "config_option_update", configOptions: sessionConfigOptions() }
-					: { sessionUpdate: "current_mode_update", currentModeId: mode } } });
+				update: scenario === "config-options-mode-drift" ? { sessionUpdate: "config_option_update", configOptions: sessionConfigOptions(session) }
+					: { sessionUpdate: "current_mode_update", currentModeId: session.mode } } });
 		}
 		const bashTimeout = /^bash timeout (\d+)$/u.exec(params.prompt.at(-1)?.text ?? "");
-		if (!continuing && bashTimeout && mcpServer) {
-			void invokeMcpTool(mcpServer, undefined, undefined, {
+		if (!continuing && bashTimeout && session.mcpServer) {
+			void invokeMcpTool(session.mcpServer, undefined, undefined, {
 				name: "pi_bash", arguments: { command: "printf ran", timeout: Number(bashTimeout[1]) },
 			}).then((result) => {
 				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
@@ -347,20 +366,24 @@ for await (const line of rl) {
 			});
 			continue;
 		}
-		if (text === "stream progress" || text === "native work" || text === "native stuck") {
-			hangingPromptId = id;
+		// `count <n> <marker>` streams `<marker><i>;` chunks on a timer, so
+		// concurrent sessions interleave.
+		const counting = /^count (\d+) (\S+)$/u.exec(text);
+		if (counting || text === "stream progress" || text === "native work" || text === "native stuck") {
+			session.hanging = id;
 			const notify = (update) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update } });
 			if (text.startsWith("native")) notify({ sessionUpdate: "tool_call_update", toolCallId: "native", status: "in_progress" });
 			if (text === "native stuck") continue;
 			let count = 0;
 			const timer = setInterval(() => {
-				if (hangingPromptId !== id) { clearInterval(timer); return; }
+				if (session.hanging !== id) { clearInterval(timer); return; }
 				count++;
 				if (text === "stream progress") notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "." } });
-				if (count < 8) return;
+				if (counting) notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${counting[2]}${count};` } });
+				if (count < (counting ? Number(counting[1]) : 8)) return;
 				clearInterval(timer);
 				if (text === "native work") notify({ sessionUpdate: "tool_call_update", toolCallId: "native", status: "completed" });
-				hangingPromptId = undefined;
+				session.hanging = undefined;
 				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 			}, Number(process.env.FAKE_PROGRESS_STEP_MS ?? 30));
 			continue;
@@ -368,15 +391,16 @@ for await (const line of rl) {
 		const notify = (update) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update } });
 		// agy reports the context size after each inference; setup sends used: 0.
 		const usageUpdate = (used) => notify({ sessionUpdate: "usage_update", used, size: 1048576 });
+		const mcpServer = session.mcpServer;
 		if (params.prompt.at(-1)?.text === "native question") {
-			elicitationPromptId = id;
+			session.elicitation = id;
 			if (!formElicitation) {
 				// CLI 1.5.13 falls back to chat and keeps the original prompt open.
 				notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Pick a color\n- [1] Red\n- [2] Blue" } });
 				continue;
 			}
 			// Captured from CLI 1.5.13's native ask_question, not a Pi MCP tool.
-			send({ jsonrpc: "2.0", id: "question-1", method: "elicitation/create", params: {
+			send({ jsonrpc: "2.0", id: `question-${params.sessionId}`, method: "elicitation/create", params: {
 				sessionId: params.sessionId, toolCallId: "ask-color", mode: "form", message: "The agent has a question.",
 				requestedSchema: { type: "object", properties: {
 					q1: { type: "string", title: "Pick a color", oneOf: [{ const: "1", title: "Red" }, { const: "2", title: "Blue" }] },
@@ -428,8 +452,8 @@ for await (const line of rl) {
 			continue;
 		}
 		if (!continuing && text.includes("bridge") && mcpServer) {
-			bridgePromptId = id;
-			finishBeforePiResult(id);
+			session.bridge = id;
+			finishBeforePiResult(session, id);
 			const reportUsage = text.includes("usage");
 			if (reportUsage) { usageUpdate(0); usageUpdate(1000); }
 			const invocation = text.includes("parallel")
@@ -444,21 +468,21 @@ for await (const line of rl) {
 				: invokeMcpTool(mcpServer, "from gemini", () => {
 					if (scenario !== "early-tool-turn-end") return;
 					setTimeout(() => {
-						if (bridgePromptId !== id) return;
-						bridgePromptId = undefined;
+						if (session.bridge !== id) return;
+						session.bridge = undefined;
 						notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "MCP timed out" } });
 						send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 					}, 250);
 				});
 			const finalInvocation = text.includes("bridge sequential")
-				? invocation.then((result) => bridgePromptId === id ? invokeMcpTool(mcpServer, "second") : result)
+				? invocation.then((result) => session.bridge === id ? invokeMcpTool(mcpServer, "second") : result)
 				: invocation;
 			void finalInvocation.then(async (result) => {
 				if (text.includes("bridge delayed")) await new Promise((resolve) => setTimeout(resolve, 500));
-				if (bridgePromptId !== id) return;
+				if (session.bridge !== id) return;
 				if (process.env.FAKE_AGENT_LOG_FILE) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
 					JSON.stringify({ method: "bridge/continue" }) + "\n");
-				bridgePromptId = undefined;
+				session.bridge = undefined;
 				if (reportUsage) usageUpdate(1800);
 				send({
 					jsonrpc: "2.0",
@@ -609,15 +633,15 @@ for await (const line of rl) {
 			continue;
 		}
 		if (!continuing && text.includes("hang")) {
-			hangingPromptId = id;
+			session.hanging = id;
 			continue;
 		}
 		if (!continuing && text.includes("permission")) {
-			permissionPromptId = id;
-			finishBeforePiResult(id);
+			session.permission = id;
+			finishBeforePiResult(session, id);
 			send({
 				jsonrpc: "2.0",
-				id: "permission-1",
+				id: `permission-${params.sessionId}`,
 				method: "session/request_permission",
 				params: {
 					sessionId: params.sessionId,
@@ -662,23 +686,23 @@ for await (const line of rl) {
 	}
 }
 
-function finishBeforePiResult(id) {
+function finishBeforePiResult(session, id) {
 	if (!scenario?.startsWith("late-")) return;
 	// The real runtime's MCP deadline can expire while Pi is still executing the tool.
 	setTimeout(() => {
-		bridgePromptId = undefined;
-		permissionPromptId = undefined;
+		session.bridge = undefined;
+		session.permission = undefined;
 		send({ jsonrpc: "2.0", id, ...(scenario === "late-error"
 			? { error: { code: -32603, message: "Prompt ended before the Pi result" } }
 			: { result: { stopReason: "end_turn" } }) });
 	}, 350);
 }
 
-function sessionModes(restored = false) {
+function sessionModes(session, restored = false) {
 	if (scenario === "no-mode-metadata") return undefined;
 	const unavailable = scenario === "no-auto-edit-mode" ? "auto_edit"
 		: scenario === "no-default-mode" || (restored && scenario === "no-default-on-restore") ? "default" : undefined;
-	return { currentModeId: mode, availableModes: permissionIds(restored).filter((id) => id !== unavailable).map((id) => ({ id, name: id })) };
+	return { currentModeId: session.mode, availableModes: permissionIds(restored).filter((id) => id !== unavailable).map((id) => ({ id, name: id })) };
 }
 
 function permissionIds(restored = false) {
@@ -686,17 +710,17 @@ function permissionIds(restored = false) {
 	return configured ? configured.split(",") : ["default", "auto_edit", "yolo"];
 }
 
-function sessionConfigOptions(restored = false) {
+function sessionConfigOptions(session, restored = false) {
 	return [
-		{ id: "model-selector", name: "Model", category: "model", type: "select", currentValue: model,
+		{ id: "model-selector", name: "Model", category: "model", type: "select", currentValue: session.model,
 			options: [{ group: "google", name: "Google", options: [
 				{ value: "auto", name: "Auto" }, { value: "gemini-test", name: "Gemini Test" },
 			] }] },
-		...(effortSelector || (scenario === "config-options-disappearing-thought" && model === "auto")
+		...(effortSelector || (scenario === "config-options-disappearing-thought" && session.model === "auto")
 			? [{ id: "thinking-level-selector", name: "Thinking", category: "thought_level", type: "select",
-				currentValue: effort, options: ["low", "medium", "high"].map((value) => ({ value, name: value })) }]
+				currentValue: session.effort, options: ["low", "medium", "high"].map((value) => ({ value, name: value })) }]
 			: []),
-		{ id: "permission-selector", name: "Permissions", category: "mode", type: "select", currentValue: mode,
+		{ id: "permission-selector", name: "Permissions", category: "mode", type: "select", currentValue: session.mode,
 			options: permissionIds(restored).map((value) => ({ value, name: value })) },
 	];
 }
