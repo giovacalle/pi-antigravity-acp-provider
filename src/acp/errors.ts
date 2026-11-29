@@ -8,7 +8,8 @@ export type AntigravityAcpErrorCode =
 	| "spawn"
 	| "timeout"
 	| "process_exit"
-	| "invalid_input";
+	| "invalid_input"
+	| "session_lost";
 
 /** Machine-readable facts about an error, published in the assistant message's `diagnostics`. */
 export type AntigravityAcpErrorDetails = Record<string, string | number>;
