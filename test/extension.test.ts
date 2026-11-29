@@ -249,7 +249,9 @@ describe("extension entry point", () => {
 
 		const text = ctx.ui.notify.mock.calls.at(-1)![0] as string;
 		expect(text).toContain("Shared processes: max 4 per process");
-		expect(text.split("\n").filter((line) => line.includes("sessions=2"))).toHaveLength(1);
+		const processLines = text.split("\n").filter((line) => line.includes(" sessions="));
+		expect(processLines).toHaveLength(1);
+		expect(processLines[0]).toMatch(/^• pid=\d+ generation=\d+ sessions=2 created=2 draining=false unknownUpdates=0$/u);
 		expect(connections).toHaveLength(1);
 	});
 

@@ -612,6 +612,45 @@ describe("shared process", () => {
 		expect(names[0]).not.toBe(names[1]);
 	});
 
+	it("never shares a process between sessions with different credentials", async () => {
+		const { runtime, connections } = setup(undefined, "yolo", undefined, { sharedProcess: true });
+		const keyed = (sessionId: string, apiKey: string) =>
+			drain(runtime.stream(model, { messages: [user("hello")] }, { sessionId, apiKey }));
+
+		const turns = await Promise.all([keyed("A", "key-one"), keyed("B", "key-two"), keyed("C", "key-one")]);
+
+		expect(turns.map((message) => message.stopReason)).toEqual(["stop", "stop", "stop"]);
+		expect(connections).toHaveLength(2);
+		expect((await runtime.snapshot()).sharedProcesses.map((item) => item.sessions).sort()).toEqual([1, 2]);
+	});
+
+	it("frees the pool slot of a session whose setup fails on a shared process", async () => {
+		const { runtime, connections, entries } = setup("set-mode-fails", "auto_edit", undefined, { sharedProcess: true });
+
+		const failed = await turn(runtime, [user("hello")], "A");
+
+		expect(failed.stopReason).toBe("error");
+		expect(entries().some((entry) => entry.method === "session/new")).toBe(true);
+		expect(entries().some((entry) => entry.method === "session/prompt")).toBe(false);
+		expect(connections).toHaveLength(1);
+		expect(connections[0]!.process.alive).toBe(true);
+		expect((await runtime.snapshot()).sharedProcesses).toMatchObject([{ sessions: 0, created: 1 }]);
+	});
+
+	it("does not count the history a restored session replays as unknown traffic", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const first = setup(undefined, "yolo", store, { sharedProcess: true });
+		const firstA = await turn(first.runtime, [user("hello")], "A");
+		await first.runtime.close();
+		const { runtime, entries } = setup("replay-on-restore", "yolo", store, { sharedProcess: true });
+
+		expect((await turn(runtime, [user("hello"), firstA, user("next", 2)], "A")).stopReason).toBe("stop");
+
+		expect(entries().filter((entry) => entry.method === "session/resume")).toHaveLength(1);
+		expect((await runtime.snapshot()).sharedProcesses).toMatchObject([{ sessions: 1, unknownSessionUpdates: 0 }]);
+	});
+
 	it("keeps a process per session when the flag is off", async () => {
 		const { runtime, connections } = setup();
 
