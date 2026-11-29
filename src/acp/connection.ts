@@ -34,6 +34,7 @@ import {
 } from "./session-state.js";
 
 const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
+const DEFAULT_LIVENESS_TIMEOUT_MS = 5_000;
 
 export interface AntigravityConnectionHandlers {
 	onUpdate?: (notification: SessionNotification) => void | Promise<void>;
@@ -51,6 +52,11 @@ export interface AntigravityConnectionOptions extends AntigravityProcessOptions 
 	/** No inbound progress while a tool/permission is outstanding (default 60 minutes). */
 	promptWorkIdleTimeoutMs?: number;
 	maxFrameBytes?: number;
+	/** Contain per-session faults (unacknowledged abort, prompt watchdog, 429 stall, session
+	 * request timeout or abort) to that session instead of closing the process, which other
+	 * sessions may share. A process that then fails a liveness check is still closed. */
+	sessionScopedFaults?: boolean;
+	livenessTimeoutMs?: number;
 }
 
 export class AntigravityAcpConnection {
@@ -66,7 +72,14 @@ export class AntigravityAcpConnection {
 	private readonly exhaustion = new Map<string, ResourceExhaustionTracker>();
 	private readonly protocolFailure: Promise<never>;
 	private readonly processFailure: Promise<never>;
+	/** Session creations, loads and resumes attempted here; agy keeps a harness for each until the process exits. */
+	sessionSetups = 0;
 	private readonly sessions = new Map<string, SessionState>();
+	private readonly sessionScopedFaults: boolean;
+	private readonly livenessTimeoutMs: number;
+	private readonly lostSessions = new Set<string>();
+	private readonly stalls = new Map<string, (error: Error) => void>();
+	private livenessCheck: Promise<void> | undefined;
 	private handlers: AntigravityConnectionHandlers;
 	private closePromise?: Promise<void>;
 
@@ -80,6 +93,8 @@ export class AntigravityAcpConnection {
 			...(enabledTools === undefined ? {} : { enabledTools: enabledTools.filter((name) => !disabled.has(name)) }),
 			disabledTools: [...disabled],
 		} };
+		this.sessionScopedFaults = options.sessionScopedFaults ?? false;
+		this.livenessTimeoutMs = options.livenessTimeoutMs ?? DEFAULT_LIVENESS_TIMEOUT_MS;
 		this.operationTimeoutMs = options.operationTimeoutMs ?? DEFAULT_OPERATION_TIMEOUT_MS;
 		this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? 10 * 60_000;
 		this.promptWorkIdleTimeoutMs = options.promptWorkIdleTimeoutMs ?? 60 * 60_000;
@@ -196,7 +211,7 @@ export class AntigravityAcpConnection {
 	}
 
 	async initialize(signal?: AbortSignal): Promise<InitializeResponse> {
-		const response = await this.withAbort(this.initialized, signal);
+		const response = await this.withAbort(this.initialized, signal, true);
 		if (response.protocolVersion !== PROTOCOL_VERSION) {
 			await this.close();
 			throw new AntigravityAcpError(
@@ -216,6 +231,7 @@ export class AntigravityAcpConnection {
 		await this.withAbort(
 			this.withDeadline(this.connection.agent.request(methods.agent.authenticate, request), timeoutMs, "authenticate"),
 			signal,
+			true,
 		);
 	}
 
@@ -238,6 +254,7 @@ export class AntigravityAcpConnection {
 		mcpServers: McpServer[] = [],
 		meta?: Record<string, unknown>,
 	): Promise<AcpNewSessionResponse> {
+		this.sessionSetups += 1;
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
@@ -262,6 +279,8 @@ export class AntigravityAcpConnection {
 		signal?: AbortSignal,
 		meta?: Record<string, unknown>,
 	): Promise<SessionState> {
+		this.assertSessionUsable(sessionId);
+		this.sessionSetups += 1;
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
@@ -281,6 +300,8 @@ export class AntigravityAcpConnection {
 		signal?: AbortSignal,
 		meta?: Record<string, unknown>,
 	): Promise<SessionState> {
+		this.assertSessionUsable(sessionId);
+		this.sessionSetups += 1;
 		await this.initialize();
 		const response = await this.withAbort(
 			this.withDeadline(
@@ -294,7 +315,7 @@ export class AntigravityAcpConnection {
 	}
 
 	async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<void> {
-		await this.initialize(signal);
+		await this.initializeForSession(signal);
 		// Match the live selectors, not a fixed suffix list: future servers may
 		// advertise levels such as `off`. Exact native model IDs take precedence.
 		const state = this.getSessionState(sessionId);
@@ -328,7 +349,7 @@ export class AntigravityAcpConnection {
 	}
 
 	async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<void> {
-		await this.initialize(signal);
+		await this.initializeForSession(signal);
 		if (await this.setSelector(sessionId, "mode", modeId, signal)) return;
 		const previousModes = this.getSessionState(sessionId).modes;
 		await this.withAbort(
@@ -355,8 +376,27 @@ export class AntigravityAcpConnection {
 		return this.watchdogs.get(sessionId)?.hold() ?? (() => undefined);
 	}
 
+	isSessionLost(sessionId: string): boolean {
+		return this.lostSessions.has(sessionId);
+	}
+
+	/** Give up on a session whose turn may still run inside agy: fail its in-flight
+	 * prompt, refuse any later prompt or restore of it on this process, and close the
+	 * process only if it no longer answers. Restore it only on another process: agy
+	 * rejects a second turn while the abandoned one may still run. */
+	abandonSession(
+		sessionId: string,
+		error: Error = new AntigravityAcpError("session_lost", "Antigravity ACP session was abandoned after a fault"),
+	): void {
+		this.lostSessions.add(sessionId);
+		this.stalls.get(sessionId)?.(error);
+		void this.cancel(sessionId).catch(() => undefined);
+		this.checkLiveness();
+	}
+
 	async prompt(request: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
 		if (signal?.aborted) throw abortError();
+		this.assertSessionUsable(request.sessionId);
 		const pending = this.withProgressWatchdog(request);
 		if (!signal) return pending;
 
@@ -376,6 +416,11 @@ export class AntigravityAcpConnection {
 				aborting = true;
 				void this.cancel(request.sessionId).catch(() => undefined);
 				cancelTimer = setTimeout(() => {
+					if (this.sessionScopedFaults) {
+						this.abandonSession(request.sessionId);
+						finish(() => reject(abortError()));
+						return;
+					}
 					void this.close().finally(() => finish(() => reject(abortError())));
 				}, 1_500);
 				cancelTimer.unref?.();
@@ -409,6 +454,39 @@ export class AntigravityAcpConnection {
 		(this.connection as ClientConnection | undefined)?.close();
 		this.closePromise ??= this.process.close().finally(() => this.diagnostics.close());
 		await this.closePromise;
+	}
+
+	/** With scoped faults, a cancelled session call must not close a process that
+	 * other sessions may share, so it gives up before sending anything instead. */
+	private async initializeForSession(signal?: AbortSignal): Promise<void> {
+		await this.initialize(this.sessionScopedFaults ? undefined : signal);
+		if (signal?.aborted) throw abortError();
+	}
+
+	private assertSessionUsable(sessionId: string): void {
+		if (this.lostSessions.has(sessionId)) {
+			throw new AntigravityAcpError("session_lost", "Antigravity ACP session was abandoned after a fault; restore it on another process or start a new one");
+		}
+	}
+
+	/** Single-flight. agy answers `session/cancel` sent as a request with a
+	 * method-not-found error at once; any response proves the process still serves. */
+	private checkLiveness(): void {
+		if (this.livenessCheck || this.closePromise) return;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		this.livenessCheck = Promise.race([
+			this.connection.agent.request("session/cancel", { sessionId: "liveness" }).then(() => undefined, () => undefined),
+			new Promise<void>((resolve) => {
+				timer = setTimeout(() => {
+					void this.close().catch(() => undefined);
+					resolve();
+				}, this.livenessTimeoutMs);
+				timer.unref?.();
+			}),
+		]).finally(() => {
+			clearTimeout(timer);
+			this.livenessCheck = undefined;
+		});
 	}
 
 	private updateSessionState(sessionId: string, response: unknown): SessionState {
@@ -450,18 +528,19 @@ export class AntigravityAcpConnection {
 		return findSessionSelector(state, category)?.currentValue === value;
 	}
 
-	private async withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	private async withAbort<T>(promise: Promise<T>, signal?: AbortSignal, processLevel = false): Promise<T> {
 		// The operation has already started. Observe it before any cancellation
 		// branch closes the transport, even when we will not await its result.
 		void promise.catch(() => undefined);
 		if (!signal) return promise;
+		const closes = processLevel || !this.sessionScopedFaults;
 		if (signal.aborted) {
-			await this.close();
+			if (closes) await this.close();
 			throw abortError();
 		}
 		return new Promise<T>((resolve, reject) => {
 			const abort = () => {
-				void this.close();
+				if (closes) void this.close();
 				reject(abortError());
 			};
 			signal.addEventListener("abort", abort, { once: true });
@@ -486,23 +565,22 @@ export class AntigravityAcpConnection {
 		const stalled = new Promise<never>((_resolve, reject) => { rejectStall = reject; });
 		const watchdog = new PromptWatchdog(this.promptIdleTimeoutMs, this.promptWorkIdleTimeoutMs, (busy, ms) => {
 			const detail = this.process.stderrTail.trim() ? `: ${this.process.stderrTail.trim()}` : "";
-			rejectStall(new AntigravityAcpError("timeout",
+			this.failPrompt(request.sessionId, rejectStall, new AntigravityAcpError("timeout",
 				`Antigravity ACP session/prompt timed out: no ${busy ? "tool/permission " : ""}progress for ${ms}ms${detail}`));
-			void this.close().catch(() => undefined);
 		});
 		// agy retries a 429 without updating or answering; fail the prompt before the idle watchdog.
 		const exhaustion = new ResourceExhaustionTracker((message) => {
 			const nextRetryMs = exhaustion.nextRetryDelayMs;
-			rejectStall(new AntigravityAcpError("quota", message, {
+			this.failPrompt(request.sessionId, rejectStall, new AntigravityAcpError("quota", message, {
 				details: {
 					reason: "rate_limited",
 					retries: exhaustion.retryCount,
 					...(nextRetryMs === undefined ? {} : { nextRetryMs: Math.round(nextRetryMs) }),
 				},
 			}));
-			void this.close().catch(() => undefined);
 		});
 		this.watchdogs.set(request.sessionId, watchdog);
+		this.stalls.set(request.sessionId, rejectStall);
 		this.exhaustion.set(request.sessionId, exhaustion);
 		watchdog.arm();
 		try {
@@ -514,8 +592,19 @@ export class AntigravityAcpConnection {
 			watchdog.dispose();
 			exhaustion.dispose();
 			this.watchdogs.delete(request.sessionId);
+			this.stalls.delete(request.sessionId);
 			this.exhaustion.delete(request.sessionId);
 		}
+	}
+
+	/** A stalled prompt abandons only its session with scoped faults; otherwise it closes the process. */
+	private failPrompt(sessionId: string, rejectStall: (error: Error) => void, error: Error): void {
+		if (this.sessionScopedFaults) {
+			this.abandonSession(sessionId, error);
+			return;
+		}
+		rejectStall(error);
+		void this.close().catch(() => undefined);
 	}
 
 	private async withDeadline<T>(promise: Promise<T>, timeoutMs: number, phase: AcpOperation): Promise<T> {
@@ -529,7 +618,8 @@ export class AntigravityAcpConnection {
 				this.processFailure,
 				new Promise<never>((_resolve, reject) => {
 					timer = setTimeout(() => {
-						void this.close();
+						if (this.sessionScopedFaults && phase !== "initialize" && phase !== "authenticate") this.checkLiveness();
+						else void this.close();
 						reject(new AcpOperationTimeoutError(phase, timeoutMs, this.process.stderrTail));
 					}, timeoutMs);
 					timer.unref?.();
