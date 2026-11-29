@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
 import { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND } from "../src/runtime.js";
+import { QUESTION_TOOL_NAME } from "../src/constants.js";
 import type { PermissionMode } from "../src/config.js";
 import type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 import type { PiEventWriter } from "../src/stream/pi-events.js";
@@ -32,7 +33,7 @@ function setup(
 	scenario?: string,
 	mode: PermissionMode = "yolo",
 	store?: AcpSessionStore,
-	runtimeOptions?: { maxBindings?: number; idleMs?: number; modeIds?: string[]; restoredModeIds?: string[]; emitModeUpdates?: boolean },
+	runtimeOptions?: { maxBindings?: number; idleMs?: number; modeIds?: string[]; restoredModeIds?: string[]; emitModeUpdates?: boolean; sharedProcess?: boolean; maxSessionsPerProcess?: number },
 ) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-runtime-safety-")); roots.push(root);
 	const log = path.join(root, "calls.jsonl"); fs.writeFileSync(log, "");
@@ -531,6 +532,198 @@ describe("session lifecycle", () => {
 		const second = await busyTurn;
 		expect(second.stopReason).toBe("stop");
 		expect(connections).toHaveLength(1);
+	});
+});
+
+describe("shared process", () => {
+	const text = (message: Awaited<ReturnType<typeof turn>>) =>
+		message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("");
+	const counted = (marker: string, n: number) => Array.from({ length: n }, (_, i) => `${marker}${i + 1};`).join("");
+
+	it("routes concurrent sessions on one process to their own streams", async () => {
+		const { runtime, connections } = setup(undefined, "yolo", undefined, { sharedProcess: true });
+
+		const [a, b] = await Promise.all([turn(runtime, [user("count 6 alpha")], "A"), turn(runtime, [user("count 6 beta")], "B")]);
+
+		expect(connections).toHaveLength(1);
+		expect(text(a)).toBe(counted("alpha", 6));
+		expect(text(b)).toBe(counted("beta", 6));
+	});
+
+	it("delivers a permission request only to the owning session", async () => {
+		const { runtime, connections } = setup(undefined, "default", undefined, { sharedProcess: true });
+
+		const [a, b] = await Promise.all([turn(runtime, [user("request permission")], "A"), turn(runtime, [user("count 3 beta")], "B")]);
+
+		expect(connections).toHaveLength(1);
+		expect(a.stopReason).toBe("toolUse");
+		expect(a.content).toContainEqual(expect.objectContaining({ type: "toolCall", name: PERMISSION_TOOL_NAME }));
+		expect(b.stopReason).toBe("stop");
+		expect(b.content.some((block) => block.type === "toolCall")).toBe(false);
+		expect(text(b)).toBe(counted("beta", 3));
+	});
+
+	it("delivers a native question only to the owning session", async () => {
+		const { runtime, connections } = setup(undefined, "yolo", undefined, { sharedProcess: true });
+
+		const [a, b] = await Promise.all([turn(runtime, [user("native question")], "A"), turn(runtime, [user("count 3 beta")], "B")]);
+
+		expect(connections).toHaveLength(1);
+		expect(a.stopReason).toBe("toolUse");
+		expect(a.content).toContainEqual(expect.objectContaining({ type: "toolCall", name: QUESTION_TOOL_NAME }));
+		expect(b.stopReason).toBe("stop");
+		expect(b.content.some((block) => block.type === "toolCall")).toBe(false);
+		expect(text(b)).toBe(counted("beta", 3));
+	});
+
+	it("abandons an aborted session that ignores cancel without disturbing the other, then resumes it on another process", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime, connections, entries } = setup(undefined, "yolo", store, { sharedProcess: true });
+		const first = await turn(runtime, [user("hello")], "A");
+		const controller = new AbortController();
+		const aborted = drain(runtime.stream(model, { messages: [user("hello"), first, user("ignore cancel", 2)] }, { sessionId: "A", apiKey: "test-key", signal: controller.signal }));
+		const other = turn(runtime, [user("count 60 beta")], "B");
+		await vi.waitFor(() => expect(entries().filter((entry) => entry.method === "session/prompt")).toHaveLength(3));
+
+		controller.abort();
+
+		expect((await aborted).stopReason).toBe("aborted");
+		const b = await other;
+		expect(b.stopReason).toBe("stop");
+		expect(text(b)).toBe(counted("beta", 60));
+		expect(connections).toHaveLength(1);
+		expect(connections[0]!.process.alive).toBe(true);
+		const next = await turn(runtime, [user("hello"), first, user("next", 3)], "A");
+		expect(next.stopReason).toBe("stop");
+		expect(connections).toHaveLength(2);
+		expect(connections[0]!.process.alive).toBe(true);
+		expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(2);
+		expect(entries().filter((entry) => entry.method === "session/resume")).toHaveLength(1);
+	});
+
+	it("gives each session on a shared process its own Pi bridge name", async () => {
+		const { runtime, entries } = setup(undefined, "yolo", undefined, { sharedProcess: true });
+		const toolTurn = (sessionId: string) => drain(runtime.stream(model, { tools, messages: [user("hello")] }, { sessionId, apiKey: "test-key" }));
+
+		await Promise.all([toolTurn("A"), toolTurn("B")]);
+
+		const names = entries().filter((entry) => entry.method === "session/new")
+			.map((entry) => (entry.params?._meta as { antigravity: { eagerMcpServers: string[] } }).antigravity.eagerMcpServers[0]);
+		expect(names).toEqual([expect.stringMatching(/^pi-bridge-[0-9a-f]{8}$/u), expect.stringMatching(/^pi-bridge-[0-9a-f]{8}$/u)]);
+		expect(names[0]).not.toBe(names[1]);
+	});
+
+	it("keeps a process per session when the flag is off", async () => {
+		const { runtime, connections } = setup();
+
+		await Promise.all([turn(runtime, [user("count 6 alpha")], "A"), turn(runtime, [user("count 6 beta")], "B")]);
+
+		expect(connections).toHaveLength(2);
+	});
+
+	it("opens another process once one holds the maximum sessions", async () => {
+		const { runtime, connections } = setup(undefined, "yolo", undefined, { sharedProcess: true, maxSessionsPerProcess: 1 });
+
+		await Promise.all([turn(runtime, [user("count 6 alpha")], "A"), turn(runtime, [user("count 6 beta")], "B")]);
+
+		expect(connections).toHaveLength(2);
+	});
+
+	it("recycles a shared process after six session setups even when more may share it", async () => {
+		const { runtime, connections } = setup(undefined, "yolo", undefined, { sharedProcess: true, maxSessionsPerProcess: 8, maxBindings: 8 });
+
+		for (let i = 0; i < 7; i += 1) expect((await turn(runtime, [user("hello")], `S${i}`)).stopReason).toBe("stop");
+
+		expect(connections).toHaveLength(2);
+	});
+
+	it("closes every shared process once its sessions go idle", async () => {
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+		try {
+			const { runtime, connections } = setup(undefined, "yolo", undefined, { sharedProcess: true, idleMs: 1_000 });
+			const turns = await Promise.all([turn(runtime, [user("hello")], "A"), turn(runtime, [user("hello")], "B")]);
+			expect(turns.map((message) => message.stopReason)).toEqual(["stop", "stop"]);
+
+			vi.advanceTimersByTime(2_000);
+
+			await connections[0]!.process.exited;
+			expect((await runtime.snapshot()).bindings).toBe(0);
+			expect(connections.every((connection) => !connection.process.alive)).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("fails every session on a process that exits", async () => {
+		const { runtime, connections } = setup(undefined, "yolo", undefined, { sharedProcess: true });
+
+		const [a, b] = await Promise.all([turn(runtime, [user("count 60 alpha")], "A"), turn(runtime, [user("crash process")], "B")]);
+
+		expect(a.stopReason).toBe("error");
+		expect(b.stopReason).toBe("error");
+		await vi.waitFor(async () => expect((await runtime.snapshot()).bindings).toBe(0));
+		expect((await turn(runtime, [user("hello")], "A")).stopReason).toBe("stop");
+		expect(connections).toHaveLength(2);
+	});
+
+	it("evicting a binding on a shared process releases only its slot", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime, connections, entries } = setup(undefined, "yolo", store, { sharedProcess: true, maxBindings: 1, idleMs: 60_000 });
+		const firstA = await turn(runtime, [user("hello")], "A");
+		const acpSessionA = store.get("A")!.acpSessionId;
+		const firstB = await turn(runtime, [user("hello")], "B");
+
+		// B's setup evicted A's idle binding to stay within maxBindings.
+		await vi.waitFor(async () => expect((await runtime.snapshot()).bindings).toBe(1));
+		expect(connections).toHaveLength(1);
+		expect(connections[0]!.process.alive).toBe(true);
+		expect(store.get("A")).toBeDefined();
+		expect(connections[0]!.isSessionLost(acpSessionA)).toBe(false);
+
+		expect((await turn(runtime, [user("hello"), firstB, user("next", 2)], "B")).stopReason).toBe("stop");
+		const nextA = await turn(runtime, [user("hello"), firstA, user("next", 2)], "A");
+
+		expect(nextA.stopReason).toBe("stop");
+		expect(connections).toHaveLength(1);
+		expect(connections[0]!.process.alive).toBe(true);
+		expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(2);
+		expect(entries().filter((entry) => entry.method === "session/resume")).toHaveLength(1);
+		expect((await runtime.snapshot()).processes[0]?.restored).toBe(true);
+	});
+
+	it.each([
+		["a quota", "quota until 1", /^Antigravity quota exceeded/u],
+		["an overflow", "overflow reply", /^Antigravity context overflow: /u],
+	])("%s reply on a shared process rebuilds only that session", async (_label, prompt, error) => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime, connections, entries } = setup(undefined, "yolo", store, { sharedProcess: true });
+		const [firstA, firstB] = await Promise.all([turn(runtime, [user("hello")], "A"), turn(runtime, [user("hello")], "B")]);
+
+		const [refused, b] = await Promise.all([
+			turn(runtime, [user("hello"), firstA, user(prompt, 2)], "A"),
+			turn(runtime, [user("hello"), firstB, user("count 6 beta", 2)], "B"),
+		]);
+
+		expect(refused.stopReason).toBe("error");
+		expect(refused.errorMessage).toMatch(error);
+		expect(store.get("A")).toBeUndefined();
+		expect(store.get("B")).toBeDefined();
+		expect(text(b)).toBe(counted("beta", 6));
+		expect(connections).toHaveLength(1);
+		expect(connections[0]!.process.alive).toBe(true);
+		expect((await runtime.snapshot()).bindings).toBe(1);
+
+		expect((await turn(runtime, [user("hello"), firstB, user("count 6 beta", 2), b, user("again", 3)], "B")).stopReason).toBe("stop");
+		const retried = await turn(runtime, [user("hello"), firstA, user(prompt === "quota until 1" ? prompt : "hello again", 2)], "A");
+
+		expect(retried.stopReason).toBe("stop");
+		if (prompt === "quota until 1") expect(text(retried)).toBe("copies: 1");
+		expect(connections).toHaveLength(1);
+		expect(connections[0]!.process.alive).toBe(true);
+		expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(3);
 	});
 });
 

@@ -48,6 +48,8 @@ export interface PiMcpBridgeOptions {
 	progressKeepaliveMs?: number;
 	/** Whether Pi's own implementation backs this tool name. Only Pi's built-in bash gets the timeout cap. */
 	isBuiltinTool?: (name: string) => boolean;
+	/** Defaults to `pi-bridge`. */
+	serverName?: string;
 }
 
 export interface ToolOmission {
@@ -123,7 +125,7 @@ export class PiMcpBridge {
 		if (!this.url) throw new AntigravityAcpError("spawn", "MCP bridge is not listening");
 		return {
 			type: "http",
-			name: "pi-bridge",
+			name: this.options.serverName ?? "pi-bridge",
 			url: this.url,
 			headers: [{ name: "Authorization", value: `Bearer ${this.token}` }],
 		};

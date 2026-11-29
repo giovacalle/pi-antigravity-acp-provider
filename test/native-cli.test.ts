@@ -151,6 +151,55 @@ describe("explicit native agy ACP", () => {
 		]);
 	});
 
+	it.skipIf(process.platform === "win32")("shares a native process only between sessions launched with the same yolo flag", async () => {
+		vi.stubEnv("AGY_ACP_CLI", installFakeCli());
+		runtime = new AntigravityRuntime(undefined, "default", undefined, { sharedProcess: true });
+		const active = runtime;
+		const prompt = (sessionId: string) => active.stream(model, {
+			messages: [{ role: "user", content: "hello", timestamp: 1 }],
+		}, { sessionId }).stream.result();
+
+		expect((await prompt("shared-a")).stopReason).toBe("stop");
+		expect((await prompt("shared-b")).stopReason).toBe("stop");
+		expect(records(argvFile).map(({ args }) => args)).toEqual([["acp"]]);
+
+		// The launch flag cannot change on a live process, so yolo sessions get their own.
+		await runtime.setPermissionMode("yolo");
+		expect((await prompt("shared-a")).stopReason).toBe("stop");
+		expect((await prompt("shared-b")).stopReason).toBe("stop");
+		expect(records(argvFile).map(({ args }) => args)).toEqual([["acp"], ["acp", "--dangerously-skip-permissions"]]);
+		expect((await runtime.snapshot()).processes).toHaveLength(2);
+		expect((await runtime.snapshot()).processes.every((process) => process.confirmedPermissionMode === "yolo")).toBe(true);
+	});
+
+	it.skipIf(process.platform === "win32")("closes a shared yolo process with a parked tool call when leaving yolo", async () => {
+		vi.stubEnv("AGY_ACP_CLI", installFakeCli());
+		const connections: AntigravityAcpConnection[] = [];
+		runtime = new AntigravityRuntime((options) => {
+			const connection = new AntigravityAcpConnection(options);
+			connections.push(connection);
+			return connection;
+		}, "yolo", undefined, { sharedProcess: true });
+		const messages = [{ role: "user" as const, content: "use bridge", timestamp: 1 }];
+		const options = { sessionId: "shared-parked-mode-switch" };
+		const first = await runtime.stream(model, { messages, tools: echoTools }, options).stream.result();
+		expect(first.stopReason).toBe("toolUse");
+		const call = first.content.find((block) => block.type === "toolCall");
+		if (!call) throw new Error("expected a bridged tool call");
+		expect(connections[0]?.process.alive).toBe(true);
+
+		// A pooled yolo process must not idle on with an abandoned turn that still bypasses approval.
+		await runtime.setPermissionMode("default");
+		await vi.waitFor(() => expect(connections[0]?.process.alive).toBe(false));
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		const result = await runtime.stream(model, { messages: [...messages, first, {
+			role: "toolResult", toolCallId: call.id, toolName: call.name, timestamp: 2, isError: false,
+			content: [{ type: "text", text: "Late tool result" }],
+		}], tools: echoTools }, options).stream.result();
+		expect(result.stopReason).toBe("stop");
+		expect(records(argvFile).map(({ args }) => args)).toEqual([["acp", "--dangerously-skip-permissions"], ["acp"]]);
+	});
+
 	it.skipIf(process.platform === "win32")("closes the yolo process with a parked tool call before continuing under default", async () => {
 		vi.stubEnv("AGY_ACP_CLI", installFakeCli());
 		const connections: AntigravityAcpConnection[] = [];
