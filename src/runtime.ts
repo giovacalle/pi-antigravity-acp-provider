@@ -186,6 +186,8 @@ export class AntigravityRuntime {
 	private readonly activeConnections = new Set<AntigravityAcpConnection>();
 	private readonly queues = new Map<string, Promise<void>>();
 	private readonly sessionCwds = new Map<string, string>();
+	// Pi sessions whose saved record should have been removed but the store failed; never restore them.
+	private readonly discardedSessions = new Set<string>();
 	private modeChanges = Promise.resolve();
 	private evictionQueue: Promise<void> = Promise.resolve();
 	private idleCleanupTimer: ReturnType<typeof setInterval> | undefined;
@@ -1007,7 +1009,7 @@ export class AntigravityRuntime {
 				mcpServer = await bridge.start();
 			}
 			const mcpServers = mcpServer ? [mcpServer] : [];
-			const saved = piSessionId ? this.sessionStore?.get(piSessionId) : undefined;
+			const saved = piSessionId && !this.discardedSessions.has(piSessionId) ? this.sessionStore?.get(piSessionId) : undefined;
 			let session: AcpNewSessionResponse | undefined;
 			let restored = false;
 			if (saved?.cwd === cwd && saved.credentialId === credentialId) {
@@ -1123,6 +1125,8 @@ export class AntigravityRuntime {
 				: {}),
 			lastActive: Date.now(),
 		});
+		// The save replaced any record the store failed to remove.
+		this.discardedSessions.delete(binding.piSessionId);
 	}
 
 	private requestPiTool(
@@ -1245,11 +1249,19 @@ export class AntigravityRuntime {
 		const entryPromise = this.bindingPromises.get(binding);
 		const current = this.bindings.get(key);
 		if (current && (entryPromise ? entryPromise === current : (await current.catch(() => undefined)) === binding && this.bindings.get(key) === current)) {
-			if (removeSaved && binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
 			this.bindings.delete(key);
 		}
 		cancelPermission(binding);
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
+		// The process exit handler may already have evicted the binding, so match the record by its ACP session,
+		// which also spares a newer binding's record.
+		if (removeSaved && binding.piSessionId) {
+			try {
+				this.sessionStore?.remove(binding.piSessionId, binding.session.sessionId);
+			} catch {
+				this.discardedSessions.add(binding.piSessionId);
+			}
+		}
 		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
 	}
 

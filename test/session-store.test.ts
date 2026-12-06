@@ -36,6 +36,12 @@ describe("AcpSessionStore", () => {
 		expect(new AcpSessionStore(file).get("pi-1")?.acpSessionId).toBe("acp-1");
 		store.save({ ...store.get("pi-1")!, acpSessionId: "acp-2", lastActive: Date.now() });
 		expect(store.get("pi-1")?.acpSessionId).toBe("acp-2");
+		const record = store.get("pi-1")!;
+		store.remove("pi-1", "acp-1");
+		expect(store.get("pi-1")?.acpSessionId).toBe("acp-2");
+		store.remove("pi-1", "acp-2");
+		expect(store.get("pi-1")).toBeUndefined();
+		store.save({ ...record, lastActive: Date.now() });
 		store.remove("pi-1");
 		expect(store.get("pi-1")).toBeUndefined();
 	});

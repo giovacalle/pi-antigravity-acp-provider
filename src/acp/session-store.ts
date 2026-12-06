@@ -40,8 +40,10 @@ export class AcpSessionStore {
 		});
 	}
 
-	remove(piSessionId: string): void {
-		withStoreLock(this.file, () => this.write(this.read().filter((record) => record.piSessionId !== piSessionId)));
+	/** Removes the Pi session's record; with `acpSessionId`, only when the record still points at that ACP session. */
+	remove(piSessionId: string, acpSessionId?: string): void {
+		withStoreLock(this.file, () => this.write(this.read().filter((record) =>
+			record.piSessionId !== piSessionId || (acpSessionId !== undefined && record.acpSessionId !== acpSessionId))));
 	}
 
 	clear(): void {
