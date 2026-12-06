@@ -109,6 +109,42 @@ describe("explicit updates during signed catalog lag", () => {
 		expect(archiveRequests()).toEqual([]);
 	});
 
+	it("publishes the new current pointer without a window where current is missing", async () => {
+		const previous = path.join(root, "versions", "a".repeat(64));
+		seedRelease(previous, "1.0.0");
+		fs.symlinkSync(
+			process.platform === "win32" ? previous : path.relative(root, previous),
+			path.join(root, "current"),
+			process.platform === "win32" ? "junction" : "dir",
+		);
+		const binary = seedRelease(path.join(root, "versions", asset.archiveSha256));
+		const observed: string[] = [];
+		// A concurrent reader resolving current after every filesystem mutation.
+		const observe = () => {
+			try {
+				const record = JSON.parse(fs.readFileSync(path.join(root, "current", "install-integrity.json"), "utf8"));
+				observed.push(fs.existsSync(path.join(root, "current", record.binaryName)) ? record.version : "incomplete");
+			} catch {
+				observed.push("missing");
+			}
+		};
+		for (const method of ["rmSync", "renameSync", "symlinkSync", "unlinkSync"] as const) {
+			const original = fs[method] as (...args: unknown[]) => unknown;
+			vi.spyOn(fs, method).mockImplementation(((...args: unknown[]) => {
+				const result = original.apply(fs, args);
+				observe();
+				return result;
+			}) as never);
+		}
+
+		await expect(updateAntigravityAcpRuntime()).resolves.toMatchObject({ version: approved.version, binary });
+
+		expect(observed).not.toContain("missing");
+		expect(observed).not.toContain("incomplete");
+		expect(observed.at(-1)).toBe(approved.version);
+		expect(fs.realpathSync(path.join(root, "current"))).toBe(path.dirname(binary));
+	});
+
 	it.each([approved.version, "998.0.0"])("retains an installed runtime at %s without downgrading", async (version) => {
 		const binary = seedRelease(path.join(root, "current"), version);
 		const before = JSON.parse(fs.readFileSync(path.join(root, "current", "install-integrity.json"), "utf8"));

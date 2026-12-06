@@ -13,7 +13,7 @@ The official ACP registry identifies Google's current release and download URLs,
 - the only two permitted archive member names and their exact sizes;
 - launch arguments.
 
-The installer verifies the signature using the public key embedded in the package, limits metadata response sizes, checks that the signed archive URL agrees with the official registry when both identify the same version, downloads into a private staging directory, enforces archive hash and size, rejects extra or unsafe ZIP members, and starts the extracted binary. It activates the immutable hash-named release only if ACP `initialize` reports protocol 1, agent name `antigravity-acp`, and the signed version. The prior release remains available while the `current` pointer changes atomically.
+The installer verifies the signature using the public key embedded in the package, limits metadata response sizes, checks that the signed archive URL agrees with the official registry when both identify the same version, downloads into a private staging directory, enforces archive hash and size, rejects extra or unsafe ZIP members, and starts the extracted binary. It activates the immutable hash-named release only if ACP `initialize` reports protocol 1, agent name `antigravity-acp`, and the signed version. The prior release remains available while the `current` pointer changes: a symlink is replaced in one atomic rename on Linux and macOS, while a legacy `current` directory or a Windows junction is moved aside and swapped in two renames (restoring the old pointer if the second fails).
 
 This follows the important installation properties used by T3 Code's open-source Antigravity integration: immutable hash-addressed releases, exact archive/member sizes, strict extraction, pre-activation ACP validation, and a separate active pointer. T3 Code also pins reviewed release metadata rather than blindly executing the newest registry URL.
 
@@ -26,7 +26,7 @@ This follows the important installation properties used by T3 Code's open-source
 /antigravity-acp update
 ```
 
-- `automatic` installs the newest signed release before opening the next managed ACP process.
+- `automatic` checks for a newer signed release in the background, at most once a day, and installs it without delaying the current turn; managed ACP processes opened after the install use it.
 - `notify` checks and reports an available signed release without installing it.
 - `manual` performs no background update check; `/antigravity-acp update` forces one.
 

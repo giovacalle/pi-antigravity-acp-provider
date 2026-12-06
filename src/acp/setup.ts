@@ -735,8 +735,26 @@ function pointCurrentAt(root: string, destination: string): void {
 		temporary,
 		process.platform === "win32" ? "junction" : "dir",
 	);
-	fs.rmSync(current, { recursive: true, force: true });
-	fs.renameSync(temporary, current);
+	try {
+		// rename(2) replaces a symlink atomically, so readers always resolve a complete install.
+		fs.renameSync(temporary, current);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (!["EISDIR", "ENOTDIR", "ENOTEMPTY", "EEXIST", "EPERM"].includes(code ?? "")) throw error;
+		// A legacy directory or a Windows junction cannot be replaced in place; move it
+		// aside instead of deleting it first so the window without current stays minimal.
+		const previous = path.join(root, `.current-previous-${process.pid}`);
+		fs.rmSync(previous, { recursive: true, force: true });
+		fs.renameSync(current, previous);
+		try {
+			fs.renameSync(temporary, current);
+		} catch (publishError) {
+			// Put the old pointer back so a failed swap never leaves current missing.
+			fs.renameSync(previous, current);
+			throw publishError;
+		}
+		fs.rmSync(previous, { recursive: true, force: true });
+	}
 }
 
 function configureDefaultAuth(): void {
