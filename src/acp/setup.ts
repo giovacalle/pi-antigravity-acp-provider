@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -32,6 +32,8 @@ const VALIDATION_TIMEOUT_MS = 90_000;
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60_000;
 const LOCK_POLL_MS = 250;
 const LOCK_STALE_MS = INSTALL_TIMEOUT_MS + 5 * 60_000;
+const OWNER_FILE = "owner.json";
+const LOCK_HEARTBEAT_MS = 60_000;
 let inFlight: Promise<void> | undefined;
 // Per-process memo: a failed or completed update check is not retried before the next interval.
 let nextUpdateCheckAt = 0;
@@ -328,15 +330,15 @@ async function installRelease(
 ): Promise<void> {
 	const versions = path.dirname(destination);
 	fs.mkdirSync(versions, { recursive: true, mode: 0o700 });
-	// Installs run under the update lock, so any staging directory left here belongs to an install that died mid-download.
-	for (const entry of fs.readdirSync(versions)) {
-		if (entry.startsWith(".install-")) fs.rmSync(path.join(versions, entry), { recursive: true, force: true });
-	}
+	// Remove staging left by installs that died mid-download; staging of a still-running installer is kept.
+	await removeAbandoned(versions, (entry) => entry.startsWith(".install-"));
+	const owner = JSON.stringify(await installerIdentity());
 	const staging = fs.mkdtempSync(path.join(versions, ".install-"));
 	const archive = path.join(staging, "download.zip");
 	const runtime = path.join(staging, "runtime");
-	fs.mkdirSync(runtime, { mode: 0o700 });
 	try {
+		fs.writeFileSync(path.join(staging, OWNER_FILE), owner, { mode: 0o600 });
+		fs.mkdirSync(runtime, { mode: 0o700 });
 		onProgress?.("Downloading the Antigravity ACP server (this is a large download)…");
 		const archiveSha256 = await download(release, archive, onProgress);
 		if (archiveSha256 !== release.archiveSha256) throw new Error("Antigravity ACP archive SHA-256 mismatch");
@@ -655,50 +657,211 @@ async function withInstallLock<T>(root: string, operation: () => Promise<T>): Pr
 	fs.mkdirSync(root, { recursive: true, mode: 0o700 });
 	const lock = path.join(root, ".update-lock");
 	const deadline = Date.now() + INSTALL_TIMEOUT_MS;
-	for (;;) {
-		try {
-			fs.mkdirSync(lock, { mode: 0o700 });
-			fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.pid, createdAt: Date.now() }), {
-				mode: 0o600,
-			});
-			break;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			if (isStaleLock(lock)) {
-				fs.rmSync(lock, { recursive: true, force: true });
-				continue;
-			}
-			if (Date.now() >= deadline) throw new Error("Timed out waiting for another ACP runtime update");
-			await delay(LOCK_POLL_MS);
-		}
+	const owner = JSON.stringify(await installerIdentity());
+	while (!tryAcquireLock(lock, owner)) {
+		const observed = readOwnerFile(lock);
+		if (await isAbandoned(lock, observed)) reclaimLock(lock, observed);
+		if (Date.now() >= deadline) throw new Error(`Timed out waiting for another ACP runtime update (lock: ${lock})`);
+		await delay(LOCK_POLL_MS);
 	}
+	// Keeps the lock visibly active for installers that cannot probe this process (another host, unknown start time).
+	const heartbeat = setInterval(() => {
+		const now = new Date();
+		try {
+			fs.utimesSync(path.join(lock, OWNER_FILE), now, now);
+		} catch {
+			// The lock is gone; release below only removes a lock this installer still owns.
+		}
+	}, LOCK_HEARTBEAT_MS);
+	heartbeat.unref();
 	try {
+		// Temporary lock directories of installers that died while acquiring or reclaiming the lock.
+		await removeAbandoned(root, (entry) => /^\.update-lock\.(new|reclaim)-/.test(entry));
 		return await operation();
 	} finally {
-		fs.rmSync(lock, { recursive: true, force: true });
+		clearInterval(heartbeat);
+		if (readOwnerFile(lock) === owner) fs.rmSync(lock, { recursive: true, force: true });
 	}
 }
 
-function isStaleLock(lock: string): boolean {
+/** Creates the lock with its owner record in one rename, so the lock path never exists without an owner. */
+function tryAcquireLock(lock: string, owner: string): boolean {
+	const pending = fs.mkdtempSync(`${lock}.new-`);
 	try {
-		const value = JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")) as {
-			pid?: unknown;
-			createdAt?: unknown;
-		};
-		if (typeof value.createdAt !== "number" || Date.now() - value.createdAt > LOCK_STALE_MS) return true;
-		if (typeof value.pid !== "number") return true;
+		fs.writeFileSync(path.join(pending, OWNER_FILE), owner, { mode: 0o600 });
+		fs.renameSync(pending, lock);
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOTEMPTY" || code === "EEXIST" || code === "EPERM") return false;
+		throw error;
+	} finally {
 		try {
-			process.kill(value.pid, 0);
-			return false;
+			fs.rmSync(pending, { recursive: true, force: true });
 		} catch {
-			return true;
+			// A leftover pending directory (e.g. EBUSY on Windows) is swept by a later install; it must not fail this one.
 		}
+	}
+}
+
+/**
+ * Removes a lock judged abandoned, but only if it is still the lock that was judged: it is first moved aside
+ * atomically, so a lock a live installer acquired in the meantime is put back instead of deleted.
+ */
+function reclaimLock(lock: string, observed: string | undefined): void {
+	const moved = `${lock}.reclaim-${randomUUID()}`;
+	try {
+		fs.renameSync(lock, moved);
 	} catch {
+		// Gone already, or busy (e.g. EPERM/EBUSY on Windows while a peer reads it): the acquire loop retries.
+		return;
+	}
+	if (readOwnerFile(moved) !== observed) {
 		try {
-			return Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS;
+			fs.renameSync(moved, lock);
 		} catch {
-			return true;
+			// Another installer already holds the lock path. The moved lock belongs to a live owner, so it is left in
+			// place; the lock sweep removes it once that owner is gone.
 		}
+		return;
+	}
+	try {
+		fs.rmSync(moved, { recursive: true, force: true });
+	} catch {
+		// The abandoned lock is already out of the way; the lock sweep removes what is left.
+	}
+}
+
+/**
+ * Removes the entries of parent selected by isLeftover whose owner is abandoned. Cleanup never fails an install:
+ * an entry that cannot be read or removed (e.g. EBUSY on Windows) is skipped and retried by a later install.
+ */
+async function removeAbandoned(parent: string, isLeftover: (entry: string) => boolean): Promise<void> {
+	let entries: string[];
+	try {
+		entries = fs.readdirSync(parent).filter(isLeftover);
+	} catch {
+		return;
+	}
+	for (const entry of entries) {
+		const directory = path.join(parent, entry);
+		try {
+			if (await isAbandoned(directory)) fs.rmSync(directory, { recursive: true, force: true });
+		} catch {
+			// Skip this entry.
+		}
+	}
+}
+
+interface InstallerIdentity {
+	pid: number;
+	hostname: string;
+	/** Process start time (see processStartTime), so a reused process id is not mistaken for the original owner. */
+	startedAt?: string | undefined;
+	token: string;
+	/** Unused by this version; older releases judge a lock stale by this age, so keep writing it. */
+	createdAt: number;
+}
+
+let ownStartTime: Promise<string | undefined> | undefined;
+
+async function installerIdentity(): Promise<InstallerIdentity> {
+	ownStartTime ??= processStartTime(process.pid);
+	return {
+		pid: process.pid,
+		hostname: os.hostname(),
+		startedAt: await ownStartTime,
+		token: randomUUID(),
+		createdAt: Date.now(),
+	};
+}
+
+/**
+ * A lock or staging directory is abandoned when its recorded owner is provably gone. When the owner cannot be
+ * verified (no readable record, no recorded or readable start time, a record from another host) it is abandoned
+ * only once nothing in it changed for longer than any install can take; a running install keeps its lock and
+ * staging fresh.
+ */
+async function isAbandoned(directory: string, raw = readOwnerFile(directory)): Promise<boolean> {
+	let liveness: InstallerLiveness = "unknown";
+	if (raw !== undefined) {
+		try {
+			liveness = await installerLiveness(JSON.parse(raw) as Partial<InstallerIdentity>);
+		} catch {
+			// Unreadable owner: judge by age.
+		}
+	}
+	if (liveness !== "unknown") return liveness === "dead";
+	try {
+		const modified = [directory, ...fs.readdirSync(directory).map((entry) => path.join(directory, entry))].map(
+			(entry) => fs.statSync(entry).mtimeMs,
+		);
+		return Date.now() - Math.max(...modified) > LOCK_STALE_MS;
+	} catch {
+		return !fs.existsSync(directory);
+	}
+}
+
+type InstallerLiveness = "alive" | "dead" | "unknown";
+
+async function installerLiveness(owner: Partial<InstallerIdentity>): Promise<InstallerLiveness> {
+	if (typeof owner.pid !== "number" || !Number.isInteger(owner.pid) || owner.pid <= 0) return "dead";
+	const liveness = await localProcessLiveness(owner.pid, owner.startedAt);
+	// The hostname of one machine can change, and process ids on another host cannot be probed: a matching local
+	// process stays alive, but a missing one only proves the owner is gone when the record is from this host.
+	if (liveness === "dead" && typeof owner.hostname === "string" && owner.hostname !== os.hostname()) return "unknown";
+	return liveness;
+}
+
+async function localProcessLiveness(pid: number, recordedStart: unknown): Promise<InstallerLiveness> {
+	try {
+		process.kill(pid, 0);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EPERM") return "dead";
+	}
+	// Without both start times a live pid may have been reused by an unrelated process.
+	if (typeof recordedStart !== "string") return "unknown";
+	const startedAt = await processStartTime(pid);
+	if (startedAt === undefined) return "unknown";
+	return startedAt === recordedStart ? "alive" : "dead";
+}
+
+/**
+ * On Linux, clock ticks since boot from /proc, which wall-clock steps do not move. Elsewhere, `ps` start time in
+ * a fixed locale and time zone. Undefined when it cannot be read.
+ */
+async function processStartTime(pid: number): Promise<string | undefined> {
+	if (process.platform === "linux") {
+		try {
+			return parseProcStatStartTime(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
+		} catch {
+			return undefined;
+		}
+	}
+	if (process.platform === "win32") return undefined;
+	try {
+		const { stdout } = await execFileAsync("ps", ["-o", "lstart=", "-p", String(pid)], {
+			env: { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" },
+			timeout: 5_000,
+		});
+		return stdout.trim() || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Field 22 (starttime) of /proc/<pid>/stat; fields are counted after the command name, which may contain ")". */
+export function parseProcStatStartTime(stat: string): string | undefined {
+	const commandEnd = stat.lastIndexOf(")");
+	if (commandEnd < 0) return undefined;
+	return stat.slice(commandEnd + 1).trim().split(/\s+/)[19] || undefined;
+}
+
+function readOwnerFile(directory: string): string | undefined {
+	try {
+		return fs.readFileSync(path.join(directory, OWNER_FILE), "utf8");
+	} catch {
+		return undefined;
 	}
 }
 
