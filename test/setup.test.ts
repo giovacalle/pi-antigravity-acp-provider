@@ -207,9 +207,11 @@ describe("managed runtime readiness", () => {
 		vi.restoreAllMocks();
 	});
 
+	let current: string;
+
 	async function loadSetupWithManagedRuntime(): Promise<typeof import("../src/acp/setup.js")> {
 		const home = temporaryDirectory();
-		const current = path.join(home, ".local", "opt", "agy-acp", "current");
+		current = path.join(home, ".local", "opt", "agy-acp", "current");
 		fs.mkdirSync(current, { recursive: true });
 		for (const name of ["agy_acp_server.par", "localharness_external"]) {
 			fs.writeFileSync(path.join(current, name), name, { mode: 0o755 });
@@ -242,6 +244,21 @@ describe("managed runtime readiness", () => {
 		vi.stubGlobal("fetch", vi.fn(() => new Promise<never>(() => undefined)));
 		await expect(setup.ensureAntigravityAcpReady()).resolves.toBeUndefined();
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"repairs the harness execute bit on every readiness check without waiting for the network",
+		async () => {
+			const setup = await loadSetupWithManagedRuntime();
+			vi.stubGlobal("fetch", vi.fn(() => new Promise<never>(() => undefined)));
+			const harness = path.join(current, "localharness_external");
+			await setup.ensureAntigravityAcpReady();
+			fs.chmodSync(harness, 0o644);
+
+			await expect(setup.ensureAntigravityAcpReady()).resolves.toBeUndefined();
+
+			expect(fs.statSync(harness).mode & 0o777).toBe(0o755);
+		},
+	);
 });
 
 function temporaryDirectory(): string {
