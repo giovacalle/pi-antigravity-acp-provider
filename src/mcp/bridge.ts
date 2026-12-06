@@ -22,6 +22,8 @@ const DEFAULT_PROGRESS_KEEPALIVE_MS = 15_000;
 // the bridge lowers it to leave room for returning the result. Progress keepalives are not known to
 // reset that deadline.
 export const BASH_TIMEOUT_CAP_SECONDS = 150;
+// Pi's built-in bash takes seconds and rejects a timeout whose milliseconds exceed setTimeout's limit.
+export const PI_BASH_MAX_TIMEOUT_SECONDS = 2_147_483_647 / 1000;
 
 interface BridgeTool {
 	mcpName: string;
@@ -41,6 +43,8 @@ export interface PiMcpBridgeOptions {
 	tools: readonly Tool[];
 	onCall: (invocation: PiToolInvocation) => Promise<CallToolResult>;
 	progressKeepaliveMs?: number;
+	/** Whether Pi's own implementation backs this tool name. Only Pi's built-in bash gets the timeout cap. */
+	isBuiltinTool?: (name: string) => boolean;
 }
 
 export interface ToolOmission {
@@ -186,8 +190,10 @@ export class PiMcpBridge {
 				extra.signal.addEventListener("abort", stopKeepalive, { once: true });
 			}
 			try {
+				// Values Pi's bash rejects pass through unchanged, so Pi still rejects them.
 				const requested = tool.piName === "bash" ? args.timeout : undefined;
-				if (typeof requested !== "number" || requested <= BASH_TIMEOUT_CAP_SECONDS) {
+				if (typeof requested !== "number" || requested <= BASH_TIMEOUT_CAP_SECONDS ||
+					requested > PI_BASH_MAX_TIMEOUT_SECONDS || this.options.isBuiltinTool?.("bash") !== true) {
 					return await this.options.onCall({ id: crypto.randomUUID(), name: tool.piName, arguments: args });
 				}
 				const result = await this.options.onCall({

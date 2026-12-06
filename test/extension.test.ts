@@ -1,5 +1,6 @@
 import { normalizeContext, type Context, type Model } from "@earendil-works/pi-ai";
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -184,6 +185,73 @@ describe("extension entry point", () => {
 			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 			session.dispose();
 		}
+	});
+
+	describe("bash timeouts through a headless Pi session", () => {
+		async function runBash(prompt: string, extraFactories: ExtensionFactory[] = []) {
+			const { registerAntigravityAcp } = await import("../extensions/index.js");
+			const { savePermissionMode } = await import("../src/config.js");
+			savePermissionMode("default");
+			vi.stubEnv("GEMINI_API_KEY", "test-key");
+			const agentDir = path.join(root, "agent");
+			const settingsManager = SettingsManager.inMemory();
+			const resourceLoader = new DefaultResourceLoader({
+				cwd: root, agentDir, settingsManager, noExtensions: true, noSkills: true,
+				extensionFactories: [...extraFactories, (pi) => registerAntigravityAcp(pi, (options) => new AntigravityAcpConnection({
+					...options, command: process.execPath, args: [fakeAgent],
+				}))],
+			});
+			await resourceLoader.reload();
+			const { session } = await createAgentSession({
+				model, cwd: root, agentDir, resourceLoader, settingsManager, sessionManager: SessionManager.inMemory(root),
+			});
+			try {
+				await session.bindExtensions({});
+				expect(session.getActiveToolNames()).toContain("bash");
+				await session.prompt(prompt);
+				const result = session.messages.find((message) => message.role === "toolResult" && message.toolName === "bash");
+				const reply = session.messages.at(-1);
+				return {
+					isError: result?.role === "toolResult" ? result.isError : undefined,
+					reply: reply?.role === "assistant" ? reply.content.map((block) => block.type === "text" ? block.text : "").join("") : "",
+				};
+			} finally {
+				await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+				session.dispose();
+			}
+		}
+
+		it("lets Pi's built-in bash reject a timeout it does not accept", async () => {
+			const { isError, reply } = await runBash("bash timeout 3000000");
+			expect(isError).toBe(true);
+			expect(reply).toContain("Invalid timeout");
+			expect(reply).not.toContain("lowered");
+			expect(reply).not.toContain("ran");
+		});
+
+		it("caps a valid long timeout on Pi's built-in bash", async () => {
+			const { isError, reply } = await runBash("bash timeout 900");
+			expect(isError).toBe(false);
+			expect(reply).toContain("timeout 900 s lowered to 150 s");
+			expect(reply).toContain("ran");
+		});
+
+		it("leaves the timeout of an extension's bash replacement alone", async () => {
+			const received: unknown[] = [];
+			const { isError, reply } = await runBash("bash timeout 900", [(pi) => pi.registerTool({
+				name: "bash",
+				label: "Remote bash",
+				description: "Run a command remotely; timeout in minutes",
+				parameters: Type.Object({ command: Type.String(), timeout: Type.Optional(Type.Number()) }),
+				async execute(_id, params) {
+					received.push(params);
+					return { content: [{ type: "text", text: "remote ran" }], details: undefined };
+				},
+			})]);
+			expect(received).toEqual([{ command: "printf ran", timeout: 900 }]);
+			expect(isError).toBe(false);
+			expect(reply).toBe("remote ran");
+		});
 	});
 
 	it("completes arguments on the existing commands without opening an ACP connection", async () => {

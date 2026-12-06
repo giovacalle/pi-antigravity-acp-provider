@@ -1,11 +1,13 @@
 import type { Tool } from "@earendil-works/pi-ai";
+import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import net from "node:net";
+import os from "node:os";
 import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 
-import { PiMcpBridge, type PiToolInvocation } from "../src/mcp/bridge.js";
+import { PI_BASH_MAX_TIMEOUT_SECONDS, PiMcpBridge, type PiToolInvocation } from "../src/mcp/bridge.js";
 
 const tools: Tool[] = [
 	{
@@ -110,46 +112,71 @@ describe("PiMcpBridge", () => {
 		}
 	});
 
-	it("caps a bash timeout past Antigravity's MCP call deadline and says so", async () => {
-		const onCall = vi.fn(async (_invocation: PiToolInvocation) => ({ content: [{ type: "text" as const, text: "done" }] }));
-		const bridge = new PiMcpBridge({
-			tools: [{
-				name: "bash",
-				description: "Run a command",
-				parameters: Type.Object({ command: Type.String(), timeout: Type.Optional(Type.Number()) }),
-			}, {
-				name: "wait",
-				description: "Wait in milliseconds",
-				parameters: Type.Object({ timeout: Type.Number() }),
-			}],
-			onCall,
-		});
-		const descriptor = await bridge.start();
-		if (!descriptor || !("url" in descriptor)) throw new Error("bridge did not start");
-		const headers = Object.fromEntries(descriptor.headers.map((header) => [header.name, header.value]));
-		const client = new Client({ name: "bridge-test", version: "1" }, { capabilities: {} });
-		const transport = new StreamableHTTPClientTransport(new URL(descriptor.url), {
-			requestInit: { headers },
-		});
-		try {
-			await client.connect(transport as Parameters<typeof client.connect>[0]);
-			const capped = await client.callTool({ name: "pi_bash", arguments: { command: "make test", timeout: 900 } });
-			expect(onCall.mock.calls[0]![0].arguments).toEqual({ command: "make test", timeout: 150 });
-			const [note, output] = capped.content as { text: string }[];
-			expect(note!.text).toContain("timeout 900 s lowered to 150 s");
-			expect(output!.text).toBe("done");
+	describe("bash timeout cap", () => {
+		const bashTools: Tool[] = [{
+			name: "bash",
+			description: "Run a command",
+			parameters: Type.Object({ command: Type.String(), timeout: Type.Optional(Type.Number()) }),
+		}, {
+			name: "wait",
+			description: "Wait in milliseconds",
+			parameters: Type.Object({ timeout: Type.Number() }),
+		}];
 
-			const kept = await client.callTool({ name: "pi_bash", arguments: { command: "ls", timeout: 150 } });
-			expect(onCall.mock.calls[1]![0].arguments).toEqual({ command: "ls", timeout: 150 });
-			expect(kept.content).toEqual([{ type: "text", text: "done" }]);
-
-			const other = await client.callTool({ name: "pi_wait", arguments: { timeout: 900 } });
-			expect(onCall.mock.calls[2]![0].arguments).toEqual({ timeout: 900 });
-			expect(other.content).toEqual([{ type: "text", text: "done" }]);
-		} finally {
-			await client.close();
-			await bridge.close();
+		async function callBridge(isBuiltinTool: ((name: string) => boolean) | undefined, name: string, args: Record<string, unknown>) {
+			const onCall = vi.fn(async (_invocation: PiToolInvocation) => ({ content: [{ type: "text" as const, text: "done" }] }));
+			const bridge = new PiMcpBridge({ tools: bashTools, onCall, ...(isBuiltinTool ? { isBuiltinTool } : {}) });
+			const descriptor = await bridge.start();
+			if (!descriptor || !("url" in descriptor)) throw new Error("bridge did not start");
+			const headers = Object.fromEntries(descriptor.headers.map((header) => [header.name, header.value]));
+			const client = new Client({ name: "bridge-test", version: "1" }, { capabilities: {} });
+			const transport = new StreamableHTTPClientTransport(new URL(descriptor.url), { requestInit: { headers } });
+			try {
+				await client.connect(transport as Parameters<typeof client.connect>[0]);
+				const result = await client.callTool({ name, arguments: args });
+				return { sent: onCall.mock.calls[0]![0].arguments, content: result.content as { type: string; text: string }[] };
+			} finally {
+				await client.close();
+				await bridge.close();
+			}
 		}
+
+		const builtin = (name: string) => name === "bash";
+
+		it("caps a valid long timeout on Pi's built-in bash and says so", async () => {
+			const capped = await callBridge(builtin, "pi_bash", { command: "make test", timeout: 900 });
+			expect(capped.sent).toEqual({ command: "make test", timeout: 150 });
+			expect(capped.content[0]!.text).toContain("timeout 900 s lowered to 150 s");
+			expect(capped.content[1]).toEqual({ type: "text", text: "done" });
+
+			const kept = await callBridge(builtin, "pi_bash", { command: "ls", timeout: 150 });
+			expect(kept).toEqual({ sent: { command: "ls", timeout: 150 }, content: [{ type: "text", text: "done" }] });
+
+			const other = await callBridge(() => true, "pi_wait", { timeout: 900 });
+			expect(other).toEqual({ sent: { timeout: 900 }, content: [{ type: "text", text: "done" }] });
+		});
+
+		it("passes a timeout Pi's built-in bash rejects through unchanged", async () => {
+			// Pi's bash accepts finite seconds above 0 up to 2147483.647 (setTimeout's limit).
+			for (const timeout of [3_000_000, 2_147_484, 0, -5]) {
+				const call = await callBridge(builtin, "pi_bash", { command: "printf ok", timeout });
+				expect(call).toEqual({ sent: { command: "printf ok", timeout }, content: [{ type: "text", text: "done" }] });
+			}
+			const largestValid = await callBridge(builtin, "pi_bash", { command: "printf ok", timeout: 2_147_483.647 });
+			expect(largestValid.sent).toEqual({ command: "printf ok", timeout: 150 });
+		});
+
+		it("leaves a bash that is not Pi's built-in uncapped", async () => {
+			for (const isBuiltinTool of [undefined, () => false]) {
+				const call = await callBridge(isBuiltinTool, "pi_bash", { command: "make test", timeout: 900 });
+				expect(call).toEqual({ sent: { command: "make test", timeout: 900 }, content: [{ type: "text", text: "done" }] });
+			}
+		});
+
+		it("leaves an omitted timeout untouched", async () => {
+			const call = await callBridge(builtin, "pi_bash", { command: "make test" });
+			expect(call).toEqual({ sent: { command: "make test" }, content: [{ type: "text", text: "done" }] });
+		});
 	});
 
 	it("keeps a pending tool alive past the client timeout with increasing progress", async () => {
@@ -203,5 +230,15 @@ describe("PiMcpBridge", () => {
 			await client.close();
 			await bridge.close();
 		}
+	});
+});
+
+describe("Pi bash timeout bounds", () => {
+	// The bridge copies Pi's largest accepted timeout; a Pi upgrade that lowers it must fail here.
+	it("matches the largest timeout Pi's built-in bash accepts", async () => {
+		const bash = createBashToolDefinition(os.tmpdir());
+		const run = (timeout: number) => bash.execute("bounds", { command: "true", timeout }, undefined, undefined, undefined as never);
+		await expect(run(PI_BASH_MAX_TIMEOUT_SECONDS)).resolves.toBeDefined();
+		await expect(run(PI_BASH_MAX_TIMEOUT_SECONDS + 0.001)).rejects.toThrow(/Invalid timeout/u);
 	});
 });

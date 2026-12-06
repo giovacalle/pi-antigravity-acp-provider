@@ -352,6 +352,14 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 		syncHelperTools(ctx.model?.provider);
 		modelRegistry = ctx.modelRegistry;
 		runtime.setSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
+		// The name alone does not say which bash runs: an extension can replace it with other units.
+		runtime.setSessionBuiltinTools(ctx.sessionManager.getSessionId(), (name) => {
+			try {
+				return pi.getAllTools().some((tool) => tool.name === name && tool.sourceInfo?.path === `builtin:${name}`);
+			} catch {
+				return false;
+			}
+		});
 		if (runtime.usesNativeCli || loadConfig().runtimeUpdates !== "notify") return;
 		try {
 			const update = await checkAntigravityAcpUpdate();

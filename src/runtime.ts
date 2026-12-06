@@ -186,6 +186,7 @@ export class AntigravityRuntime {
 	private readonly activeConnections = new Set<AntigravityAcpConnection>();
 	private readonly queues = new Map<string, Promise<void>>();
 	private readonly sessionCwds = new Map<string, string>();
+	private readonly sessionBuiltinTools = new Map<string, (name: string) => boolean>();
 	private modeChanges = Promise.resolve();
 	private evictionQueue: Promise<void> = Promise.resolve();
 	private idleCleanupTimer: ReturnType<typeof setInterval> | undefined;
@@ -566,11 +567,17 @@ export class AntigravityRuntime {
 		this.sessionCwds.set(piSessionId, cwd);
 	}
 
+	/** Tells which tool names Pi's own implementations back in a session; the bridge asks on each call. */
+	setSessionBuiltinTools(piSessionId: string, isBuiltin: (name: string) => boolean): void {
+		this.sessionBuiltinTools.set(piSessionId, isBuiltin);
+	}
+
 	/** Closes one Pi session's binding but keeps its saved record so a later turn can resume it. */
 	async closeSession(piSessionId: string): Promise<void> {
 		const key = `sid:${piSessionId}`;
 		this.bumpSessionEpoch(key);
 		this.sessionCwds.delete(piSessionId);
+		this.sessionBuiltinTools.delete(piSessionId);
 		this.queues.delete(key);
 		const binding = await this.bindings.get(key)?.catch(() => undefined);
 		if (!binding) return;
@@ -995,6 +1002,7 @@ export class AntigravityRuntime {
 				bridge = new PiMcpBridge({
 					tools,
 					onCall: (invocation) => this.requestPiTool(binding, invocation),
+					isBuiltinTool: (name) => piSessionId !== undefined && this.sessionBuiltinTools.get(piSessionId)?.(name) === true,
 				});
 				mcpServer = await bridge.start();
 			}

@@ -308,6 +308,22 @@ for await (const line of rl) {
 				update: scenario === "config-options-mode-drift" ? { sessionUpdate: "config_option_update", configOptions: sessionConfigOptions() }
 					: { sessionUpdate: "current_mode_update", currentModeId: mode } } });
 		}
+		const bashTimeout = /^bash timeout (\d+)$/u.exec(params.prompt.at(-1)?.text ?? "");
+		if (!continuing && bashTimeout && mcpServer) {
+			void invokeMcpTool(mcpServer, undefined, undefined, {
+				name: "pi_bash", arguments: { command: "printf ran", timeout: Number(bashTimeout[1]) },
+			}).then((result) => {
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
+					update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: result } } } });
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			}).catch((error) => {
+				// Surface a failed bridge call instead of leaving the turn open until the test times out.
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
+					update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `bridge error: ${error?.message ?? error}` } } } });
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			});
+			continue;
+		}
 		if (text === "stream progress" || text === "native work" || text === "native stuck") {
 			hangingPromptId = id;
 			const notify = (update) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update } });
@@ -632,14 +648,14 @@ function sessionConfigOptions(restored = false) {
 	];
 }
 
-async function invokeMcpTool(server, text, onConnected) {
+async function invokeMcpTool(server, text, onConnected, call = { name: "pi_echo", arguments: { text } }) {
 	const headers = Object.fromEntries(server.headers.map((header) => [header.name, header.value]));
 	const client = new Client({ name: "fake-gemini", version: "1" }, { capabilities: {} });
 	const transport = new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } });
 	try {
 		await client.connect(transport);
 		onConnected?.();
-		const result = await client.callTool({ name: "pi_echo", arguments: { text } });
+		const result = await client.callTool(call);
 		return result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
 	} finally {
 		await client.close();
