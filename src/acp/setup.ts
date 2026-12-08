@@ -33,6 +33,9 @@ const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60_000;
 const LOCK_POLL_MS = 250;
 const LOCK_STALE_MS = INSTALL_TIMEOUT_MS + 5 * 60_000;
 let inFlight: Promise<void> | undefined;
+// Per-process memo: a failed or completed update check is not retried before the next interval.
+let nextUpdateCheckAt = 0;
+let backgroundUpdate: Promise<void> | undefined;
 
 interface RegistryEntry {
 	archive: string;
@@ -176,21 +179,32 @@ async function ensureOnce(onProgress?: (message: string) => void): Promise<void>
 	}
 
 	if (launch && launch.source !== "managed") return;
-	if (launch) repairRuntimeExecutablePermissions(path.dirname(launch.command));
-	if (launch && loadConfig().runtimeUpdates !== "automatic") return;
-
-	let resolved: Awaited<ReturnType<typeof resolveLatestRelease>>;
-	try {
-		resolved = await resolveLatestRelease(platformKey(), false);
-	} catch (error) {
-		// Registry or manifest outages must not disable a working managed runtime.
-		if (launch) return;
-		throw error;
+	if (launch) {
+		// Local launch repair is cheap and runs on every check; only the network is skipped.
+		repairRuntimeExecutablePermissions(path.dirname(launch.command));
+		// A working runtime never waits for the network; updates land for later spawns.
+		if (loadConfig().runtimeUpdates === "automatic") updateInBackground(launch);
+		return;
 	}
-	const { release } = resolved;
-	const installedVersion = launch ? readInstallRecord(path.dirname(launch.command))?.version : undefined;
-	if (installedVersion && compareRuntimeVersions(installedVersion, release.version) >= 0) return;
+
+	const { release } = await resolveLatestRelease(platformKey(), false);
 	await installRuntime(release, onProgress);
+}
+
+function updateInBackground(launch: AntigravityLaunch): void {
+	if (backgroundUpdate || Date.now() < nextUpdateCheckAt) return;
+	nextUpdateCheckAt = Date.now() + UPDATE_CHECK_INTERVAL_MS;
+	backgroundUpdate = (async () => {
+		const { release } = await resolveLatestRelease(platformKey(), false);
+		const installedVersion = readInstallRecord(path.dirname(launch.command))?.version;
+		if (installedVersion && compareRuntimeVersions(installedVersion, release.version) >= 0) return;
+		await installRuntime(release);
+	})()
+		// Registry or manifest outages must not disable a working managed runtime.
+		.catch(() => undefined)
+		.finally(() => {
+			backgroundUpdate = undefined;
+		});
 }
 
 async function resolveLatestRelease(
@@ -721,8 +735,26 @@ function pointCurrentAt(root: string, destination: string): void {
 		temporary,
 		process.platform === "win32" ? "junction" : "dir",
 	);
-	fs.rmSync(current, { recursive: true, force: true });
-	fs.renameSync(temporary, current);
+	try {
+		// rename(2) replaces a symlink atomically, so readers always resolve a complete install.
+		fs.renameSync(temporary, current);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (!["EISDIR", "ENOTDIR", "ENOTEMPTY", "EEXIST", "EPERM"].includes(code ?? "")) throw error;
+		// A legacy directory or a Windows junction cannot be replaced in place; move it
+		// aside instead of deleting it first so the window without current stays minimal.
+		const previous = path.join(root, `.current-previous-${process.pid}`);
+		fs.rmSync(previous, { recursive: true, force: true });
+		fs.renameSync(current, previous);
+		try {
+			fs.renameSync(temporary, current);
+		} catch (publishError) {
+			// Put the old pointer back so a failed swap never leaves current missing.
+			fs.renameSync(previous, current);
+			throw publishError;
+		}
+		fs.rmSync(previous, { recursive: true, force: true });
+	}
 }
 
 function configureDefaultAuth(): void {
