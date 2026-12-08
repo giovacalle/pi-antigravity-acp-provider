@@ -30,7 +30,7 @@ import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./a
 import { providerAcpDirectory, providerAcpEnvironment } from "./acp/credential-storage.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { NATIVE_AUTH_GUIDANCE, resolveNativeAgy } from "./acp/native-cli.js";
-import { quotaExhaustion } from "./acp/quota.js";
+import { contextOverflow, quotaExhaustion } from "./acp/quota.js";
 import { confirmsPermissionMode, permissionModeId, unsupportedPermissionMode } from "./acp/permission-policy.js";
 import { canonicalJson } from "./acp/runtime-manifest.js";
 import { elicitationForm, elicitationResult, questionHistory, type QuestionForm } from "./acp/elicitation.js";
@@ -186,6 +186,8 @@ export class AntigravityRuntime {
 	private readonly activeConnections = new Set<AntigravityAcpConnection>();
 	private readonly queues = new Map<string, Promise<void>>();
 	private readonly sessionCwds = new Map<string, string>();
+	// Pi sessions whose saved record should have been removed but the store failed; never restore them.
+	private readonly discardedSessions = new Set<string>();
 	private modeChanges = Promise.resolve();
 	private evictionQueue: Promise<void> = Promise.resolve();
 	private idleCleanupTimer: ReturnType<typeof setInterval> | undefined;
@@ -801,10 +803,11 @@ export class AntigravityRuntime {
 				if (binding.abortRequested) throw abortError();
 				const usage = usageFromPrompt(response, model);
 				this.metrics.record(response, usage);
-				// agy reports exhaustion as an ordinary reply; fail it before the turn is persisted.
-				const quota = usage.totalTokens === 0 || response.stopReason === "refusal"
-					? quotaExhaustion(activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join(""))
-					: undefined;
+				// agy reports exhaustion and overflow as ordinary replies; fail them before the turn is persisted.
+				const reply = activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join("");
+				// Only a reply with no inference usage, or a refusal, can be the server's notice rather than a model answer.
+				const rejected = usage.totalTokens === 0 || response.stopReason === "refusal";
+				const quota = rejected ? quotaExhaustion(reply) : undefined;
 				if (quota) {
 					throw new AntigravityAcpError("quota",
 						`Antigravity quota exceeded for ${binding.modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`,
@@ -816,6 +819,8 @@ export class AntigravityRuntime {
 							},
 						});
 				}
+				const overflow = rejected ? contextOverflow(reply) : undefined;
+				if (overflow) throw new AntigravityAcpError("overflow", overflow);
 				if (binding.contextUsed !== undefined) {
 					// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,
 					// only the latest context size is known, not its cache split; metrics above keep billed totals.
@@ -852,9 +857,14 @@ export class AntigravityRuntime {
 					this.commitProgress(binding, (binding.writer ?? writer).message);
 				}
 				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
+				const refused = error instanceof AntigravityAcpError && (error.code === "quota" || error.code === "overflow");
 				// Evict closing connections before failing the stream can wake a retry.
-				if (isConnectionDead(binding.connection)) await this.dropBinding(key, binding);
+				if (!refused && isConnectionDead(binding.connection)) await this.dropBinding(key, binding);
 				binding.writer?.fail(error, isAbort(error));
+				// agy keeps a refused prompt in its session while Pi does not count it as seen, so a retry on that
+				// session would append the unseen tail again; rebuild the next turn from Pi history instead.
+				// Closing first would fail the stream with a generic error. A retry waits for this turn's queue.
+				if (refused) await this.dropBinding(key, binding, true);
 				throw error;
 			} finally {
 				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
@@ -999,7 +1009,7 @@ export class AntigravityRuntime {
 				mcpServer = await bridge.start();
 			}
 			const mcpServers = mcpServer ? [mcpServer] : [];
-			const saved = piSessionId ? this.sessionStore?.get(piSessionId) : undefined;
+			const saved = piSessionId && !this.discardedSessions.has(piSessionId) ? this.sessionStore?.get(piSessionId) : undefined;
 			let session: AcpNewSessionResponse | undefined;
 			let restored = false;
 			if (saved?.cwd === cwd && saved.credentialId === credentialId) {
@@ -1115,6 +1125,8 @@ export class AntigravityRuntime {
 				: {}),
 			lastActive: Date.now(),
 		});
+		// The save replaced any record the store failed to remove.
+		this.discardedSessions.delete(binding.piSessionId);
 	}
 
 	private requestPiTool(
@@ -1237,11 +1249,19 @@ export class AntigravityRuntime {
 		const entryPromise = this.bindingPromises.get(binding);
 		const current = this.bindings.get(key);
 		if (current && (entryPromise ? entryPromise === current : (await current.catch(() => undefined)) === binding && this.bindings.get(key) === current)) {
-			if (removeSaved && binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
 			this.bindings.delete(key);
 		}
 		cancelPermission(binding);
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
+		// The process exit handler may already have evicted the binding, so match the record by its ACP session,
+		// which also spares a newer binding's record.
+		if (removeSaved && binding.piSessionId) {
+			try {
+				this.sessionStore?.remove(binding.piSessionId, binding.session.sessionId);
+			} catch {
+				this.discardedSessions.add(binding.piSessionId);
+			}
+		}
 		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
 	}
 

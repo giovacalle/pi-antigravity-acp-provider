@@ -785,10 +785,8 @@ describe("quota exhaustion", () => {
 			error: expect.objectContaining({ code: "quota" }),
 			details: { reason: "account_exhausted", model: expect.any(String), resetAt: new Date(resetAt).toISOString() },
 		})]);
-		const snapshot = await runtime.snapshot();
-		expect(snapshot.bindings).toBe(1);
-		expect(snapshot.processes[0]?.alive).toBe(true);
-		expect(store.get("quota")?.messageCount ?? 0).toBe(0);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(store.get("quota")).toBeUndefined();
 	});
 
 	it("converts the absolute reset date to ISO", async () => {
@@ -825,7 +823,91 @@ describe("quota exhaustion", () => {
 			details: { reason: "rate_limited", retries: 3 },
 		});
 		expect(isRetryableAssistantError(message)).toBe(false);
-		expect(store.get("exhausted")?.messageCount ?? 0).toBe(0);
+		expect(store.get("exhausted")).toBeUndefined();
+	});
+
+	it("removes the saved session when the 429 stall's process exits before the turn cleans up", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime, entries } = setup("resource-exhausted", "yolo", store);
+		// Hold the stall error until the child has exited, so its exit handler evicts the warm binding first.
+		const prompt = AntigravityAcpConnection.prototype.prompt;
+		vi.spyOn(AntigravityAcpConnection.prototype, "prompt").mockImplementation(async function (this: AntigravityAcpConnection, ...args) {
+			try {
+				return await prompt.apply(this, args);
+			} catch (error) {
+				await this.process.exited;
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				throw error;
+			}
+		});
+		const message = await turn(runtime, [user("Reply with exactly: PONG")], "exhausted-exit");
+		expect(message.errorMessage).toMatch(/^Antigravity quota exceeded:/u);
+		expect(store.get("exhausted-exit")).toBeUndefined();
+		await turn(runtime, [user("Reply with exactly: PONG retries 0")], "exhausted-exit");
+		expect(entries().some((entry) => entry.method === "session/resume" || entry.method === "session/load")).toBe(false);
+	});
+
+	it("retries after quota replies without duplicating the request in the Antigravity session", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime } = setup(undefined, "yolo", store);
+		const first = await turn(runtime, [user("hello")], "quota-retry");
+		expect(first.stopReason).toBe("stop");
+		const retry = [user("hello"), first, user("quota until 3", 2)];
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const refused = await turn(runtime, retry, "quota-retry");
+			expect(refused.errorMessage).toMatch(/^Antigravity quota exceeded/u);
+		}
+		const recovered = await turn(runtime, retry, "quota-retry");
+		expect(recovered.stopReason).toBe("stop");
+		expect(recovered.content).toEqual([{ type: "text", text: "copies: 1" }]);
+	});
+
+	it("rebuilds the next turn when removing the refused session record fails", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime, entries } = setup(undefined, "yolo", store);
+		const first = await turn(runtime, [user("hello")], "quota-store");
+		vi.spyOn(store, "remove").mockImplementationOnce(() => { throw new Error("sessions.json is locked"); });
+		const retry = [user("hello"), first, user("quota until 1", 2)];
+		const refused = await turn(runtime, retry, "quota-store");
+		expect(refused.errorMessage).toMatch(/^Antigravity quota exceeded/u);
+		const recovered = await turn(runtime, retry, "quota-store");
+		expect(recovered.content).toEqual([{ type: "text", text: "copies: 1" }]);
+		expect(entries().filter((entry) => entry.method === "session/new")).toHaveLength(2);
+		expect(entries().some((entry) => entry.method === "session/resume" || entry.method === "session/load")).toBe(false);
+		// The rebuilt session's save clears the discard, so its record restores again later.
+		await runtime.closeSession("quota-store");
+		await turn(runtime, [...retry, recovered, user("hello", 4)], "quota-store");
+		expect(entries().some((entry) => entry.method === "session/resume" || entry.method === "session/load")).toBe(true);
+	});
+
+	it("fails an over-long input reported as a reply so Pi can compact", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime } = setup(undefined, "yolo", store);
+		const first = await turn(runtime, [user("hello")], "overflow");
+		const message = await turn(runtime, [user("hello"), first, user("overflow reply", 2)], "overflow");
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toMatch(/^Antigravity context overflow: /u);
+		expect(isContextOverflow(message, model.contextWindow)).toBe(true);
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(store.get("overflow")).toBeUndefined();
+	});
+
+	it("keeps a metered reply that repeats the overflow notice as a normal answer", async () => {
+		const fixture = setup();
+		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { runtime } = setup(undefined, "yolo", store);
+		const first = await turn(runtime, [user("hello")], "overflow-metered");
+		const message = await turn(runtime, [user("hello"), first, user("overflow reply metered", 2)], "overflow-metered");
+		expect(message.stopReason).toBe("stop");
+		expect(message.content).toEqual([expect.objectContaining({ type: "text",
+			text: expect.stringMatching(/^The input token count exceeds the maximum number of tokens allowed/u) })]);
+		expect(isContextOverflow(message, model.contextWindow)).toBe(false);
+		expect((await runtime.snapshot()).bindings).toBe(1);
+		expect(store.get("overflow-metered")?.messageCount).toBe(3);
 	});
 
 	it("leaves a normal reply that quotes the wording untouched", async () => {
