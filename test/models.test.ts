@@ -4,6 +4,16 @@ import { FALLBACK_MODELS, projectModels, resolveAcpModelId, restoreModels, split
 import { createAntigravityProvider } from "../src/provider.js";
 
 describe("projectModels", () => {
+	it("publishes a 450K context window for fallback and discovered models", () => {
+		const discovered = projectModels([
+			{ modelId: "gemini-test", name: "Gemini Test" },
+			{ modelId: "gemini-4-argon-high", name: "Gemini 4 Argon (High)" },
+		]);
+		for (const model of [...FALLBACK_MODELS, ...discovered]) {
+			expect(model).toMatchObject({ contextWindow: 450_000, maxTokens: 65_536 });
+		}
+	});
+
 	it("keeps Flash as the conservative offline default while allowing explicit Argon selection", () => {
 		expect(FALLBACK_MODELS[0]?.id).toBe("gemini-3.8-flash");
 		expect(FALLBACK_MODELS.some((model) => model.id === "gemini-4-argon")).toBe(true);
@@ -118,7 +128,7 @@ describe("restoreModels", () => {
 	});
 
 	it("rebuilds entries with current rates and limits instead of trusting stored values", () => {
-		const stale = { ...discovered[0]!, cost: { input: 99, output: 99, cacheRead: 99, cacheWrite: 99 }, contextWindow: 1 };
+		const stale = { ...discovered[0]!, cost: { input: 99, output: 99, cacheRead: 99, cacheWrite: 99 }, contextWindow: 1_000_000 };
 		const [restored] = restoreModels([stale]);
 		expect(restored?.cost).toEqual(discovered[0]!.cost);
 		expect(restored?.contextWindow).toBe(discovered[0]!.contextWindow);

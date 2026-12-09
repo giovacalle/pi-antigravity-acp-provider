@@ -25,7 +25,7 @@ export function acquireSharedRuntime(connectionFactory?: AntigravityConnectionFa
 		const runtime = new AntigravityRuntime(connectionFactory, config.permissions, undefined, {
 			toolActivityMode: config.toolActivity,
 		});
-		shared = { runtime, provider: createAntigravityProvider(runtime).provider, refs: 0, version: PACKAGE_VERSION };
+		shared = { runtime, provider: createAntigravityProvider(runtime, config).provider, refs: 0, version: PACKAGE_VERSION };
 		slots[KEY] = shared;
 	}
 	shared.refs += 1;

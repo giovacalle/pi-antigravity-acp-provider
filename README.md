@@ -119,6 +119,7 @@ Settings live in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (de
 - `permissions`: `yolo` (default), `auto_edit`, or `default`
 - `runtimeUpdates`: `automatic` (default), `notify`, or `manual` — see [`docs/RUNTIME-UPDATES.md`](docs/RUNTIME-UPDATES.md)
 - `toolActivity`: `compact` (default), `off`, or `full`
+- `contextWindow`: `450000` tokens by default. Pi compacts above `contextWindow - reserveTokens` (433,616 tokens with Pi's default reserve), leaving headroom before agy's [reported ~500K server-side compaction](https://github.com/zacbemis/pi-antigravity-acp-provider/issues/151). Set an integer from `65537` to `1000000` to override this for both the managed and native CLI providers. Restart Pi after changing it.
 - `nativeWorkflows`: `false` (default) — excludes `run_workflow` so Antigravity does not generate `skills/system/run-workflow/SKILL.md` in your workspace (see [upstream #1330](https://github.com/google-antigravity/antigravity-cli/issues/1330)). Set to `true` to let the tool lists below control its availability.
 - `enabledTools`: unset by default — allow only the listed Antigravity built-in tool IDs, e.g. `["search_web", "read_url_content"]`. An empty array or a non-array value disables all built-in tools and leaves Pi MCP tools available.
 - `disabledTools`: `[]` (default) — deny the listed Antigravity built-in tool IDs, e.g. `["run_command", "generate_image"]`. The denylist wins when both lists are set. `run_workflow` is added to it while `nativeWorkflows` is `false`.

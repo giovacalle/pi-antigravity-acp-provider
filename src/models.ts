@@ -7,6 +7,11 @@ import type {
 
 export const PROVIDER_ID = "antigravity-acp";
 export const API_ID = "antigravity-acp";
+export const MAX_CONTEXT_WINDOW = 1_000_000;
+export const MAX_OUTPUT_TOKENS = 65_536;
+
+// With Pi's default 16,384-token reserve, compact above 433,616, ahead of agy's reported ~500K (#151).
+const DEFAULT_CONTEXT_WINDOW = 450_000;
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
 type Effort = "low" | "medium" | "high" | "xhigh";
@@ -268,8 +273,8 @@ function baseModel(
 		...(thinkingLevelMap ? { thinkingLevelMap } : {}),
 		input: ["text", "image"],
 		cost: costRatesFor(id),
-		contextWindow: 1_000_000,
-		maxTokens: 65_536,
+		contextWindow: DEFAULT_CONTEXT_WINDOW,
+		maxTokens: MAX_OUTPUT_TOKENS,
 	};
 }
 

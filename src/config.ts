@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { MAX_CONTEXT_WINDOW, MAX_OUTPUT_TOKENS } from "./models.js";
 
 export type PermissionMode = "default" | "auto_edit" | "yolo";
 export type RuntimeUpdateMode = "automatic" | "notify" | "manual";
@@ -10,6 +11,7 @@ export interface AntigravityAcpConfig {
 	permissions: PermissionMode;
 	runtimeUpdates: RuntimeUpdateMode;
 	toolActivity: ToolActivityMode;
+	contextWindow?: number;
 	nativeWorkflows: boolean;
 	enabledTools?: string[];
 	disabledTools: string[];
@@ -54,27 +56,31 @@ export const LEGACY_GEMINI_CONFIG_PATH = resolveLegacyGeminiConfigPath();
 
 export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 	if (file === resolveConfigPath()) migrateConfig(file);
+	const parsed = readConfig(file);
+	const contextWindow = parsed.contextWindow;
+	if (contextWindow !== undefined && (typeof contextWindow !== "number" || !Number.isInteger(contextWindow) ||
+		contextWindow <= MAX_OUTPUT_TOKENS || contextWindow > MAX_CONTEXT_WINDOW)) {
+		throw new Error(`Invalid contextWindow in ${file}: expected an integer from ${MAX_OUTPUT_TOKENS + 1} to ${MAX_CONTEXT_WINDOW}.`);
+	}
+	return {
+		permissions: isPermissionMode(parsed.permissions) ? parsed.permissions : "yolo",
+		runtimeUpdates: isRuntimeUpdateMode(parsed.runtimeUpdates) ? parsed.runtimeUpdates : "automatic",
+		toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
+		...(contextWindow === undefined ? {} : { contextWindow }),
+		nativeWorkflows: parsed.nativeWorkflows === true,
+		...(parsed.enabledTools === undefined ? {} : { enabledTools: parseToolNames(parsed.enabledTools) }),
+		disabledTools: parseToolNames(parsed.disabledTools),
+	};
+}
+
+function readConfig(file: string): Record<string, unknown> {
 	try {
-		const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as {
-			permissions?: unknown;
-			runtimeUpdates?: unknown;
-			toolActivity?: unknown;
-			nativeWorkflows?: unknown;
-			enabledTools?: unknown;
-			disabledTools?: unknown;
-		};
-		return {
-			permissions: isPermissionMode(parsed.permissions) ? parsed.permissions : "yolo",
-			runtimeUpdates: isRuntimeUpdateMode(parsed.runtimeUpdates) ? parsed.runtimeUpdates : "automatic",
-			toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
-			nativeWorkflows: parsed.nativeWorkflows === true,
-			...(parsed.enabledTools === undefined ? {} : { enabledTools: parseToolNames(parsed.enabledTools) }),
-			disabledTools: parseToolNames(parsed.disabledTools),
-		};
+		const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
 	} catch {
 		// Missing or malformed configuration uses the documented defaults.
 	}
-	return { permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", nativeWorkflows: false, disabledTools: [] };
+	return {};
 }
 
 function parseToolNames(value: unknown): string[] {

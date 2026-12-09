@@ -11,6 +11,7 @@ import type {
 import { AntigravityAcpError } from "./acp/errors.js";
 import { NATIVE_PROVIDER_ID } from "./acp/native-cli.js";
 import { hasSavedGoogleLogin, isGoogleLoginMarker, newGoogleLoginMarker } from "./auth.js";
+import { loadConfig, type AntigravityAcpConfig } from "./config.js";
 import { FALLBACK_MODELS, modelForAcpStream, projectModels, PROVIDER_ID, restoreModels } from "./models.js";
 import { AntigravityRuntime } from "./runtime.js";
 
@@ -19,11 +20,14 @@ export interface AntigravityProviderBundle {
 	runtime: AntigravityRuntime;
 }
 
-export function createAntigravityProvider(runtime = new AntigravityRuntime()): AntigravityProviderBundle {
+export function createAntigravityProvider(
+	runtime = new AntigravityRuntime(),
+	{ contextWindow }: Pick<AntigravityAcpConfig, "contextWindow"> = loadConfig(),
+): AntigravityProviderBundle {
 	// A stored standalone OAuth record takes precedence over ambient auth in Pi.
 	const id = runtime.usesNativeCli ? NATIVE_PROVIDER_ID : PROVIDER_ID;
 	const catalog = (entries: readonly Model<"antigravity-acp">[]) =>
-		entries.map((entry) => entry.provider === id ? entry : { ...entry, provider: id });
+		entries.map((entry) => ({ ...entry, provider: id, contextWindow: contextWindow ?? entry.contextWindow }));
 	let models = catalog(FALLBACK_MODELS);
 	const provider: Provider<"antigravity-acp"> = {
 		id,
@@ -115,7 +119,7 @@ export function createAntigravityProvider(runtime = new AntigravityRuntime()): A
 				if (runtime.usesNativeCli) return;
 				// Restore the last discovered catalog before Pi resolves startup model
 				// patterns, so models outside the offline fallback stay selectable.
-				const restored = restoreModels(context.stored?.models ?? []);
+				const restored = catalog(restoreModels(context.stored?.models ?? []));
 				if (restored.length === 0) return;
 				await context.publish({
 					update: () => {

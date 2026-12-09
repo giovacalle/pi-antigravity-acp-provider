@@ -1,15 +1,67 @@
-import { normalizeContext } from "@earendil-works/pi-ai";
+import { normalizeContext, type ModelsPublication } from "@earendil-works/pi-ai";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
+import { resolveConfigPath } from "../src/config.js";
 import { FALLBACK_MODELS } from "../src/models.js";
 import { createAntigravityProvider } from "../src/provider.js";
 import { AntigravityRuntime } from "../src/runtime.js";
 
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
 const model = FALLBACK_MODELS[0]!;
+
+describe("provider catalog context window", () => {
+	it.each([
+		["antigravity-acp", undefined],
+		["antigravity-acp-cli", process.execPath],
+	])("publishes the profile override for %s", async (id, nativeCli) => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-window-profile-"));
+		vi.stubEnv("PI_CODING_AGENT_DIR", root);
+		vi.stubEnv("AGY_ACP_CLI", nativeCli);
+		const runtime = new AntigravityRuntime(() => { throw new Error("catalog test must not spawn ACP"); });
+		try {
+			const file = resolveConfigPath();
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.writeFileSync(file, JSON.stringify({ contextWindow: 600_000 }));
+			const discover = vi.spyOn(runtime, "discoverModels").mockResolvedValue([{ modelId: "gemini-new", name: "Gemini New" }]);
+			const { provider } = createAntigravityProvider(runtime);
+			const publish = vi.fn(async ({ update }: ModelsPublication) => {
+				update?.();
+				return true;
+			});
+			const signal = new AbortController().signal;
+			const checkCatalog = () => {
+				const models = provider.getModels();
+				expect(models.length).toBeGreaterThan(0);
+				for (const entry of models) expect(entry).toMatchObject({ provider: id, contextWindow: 600_000 });
+			};
+
+			checkCatalog();
+			if (!nativeCli) {
+				const cached = { ...model, id: "gemini-cached", contextWindow: 1_000_000 };
+				await provider.refreshModels!({ allowNetwork: false, signal, stored: { models: [cached] }, publish });
+				expect(discover).not.toHaveBeenCalled();
+				expect(provider.getModels().map((entry) => entry.id)).toEqual(["gemini-cached"]);
+				checkCatalog();
+			}
+			await provider.refreshModels!({ allowNetwork: true, signal, credential: { type: "api_key", key: "test-key" }, publish });
+			expect(discover).toHaveBeenCalledWith(nativeCli ? undefined : "test-key", signal);
+			expect(provider.getModels().map((entry) => entry.id)).toEqual(["gemini-new"]);
+			checkCatalog();
+			if (nativeCli) expect(publish.mock.lastCall?.[0]).not.toHaveProperty("persist");
+			else expect(publish.mock.lastCall?.[0]).toHaveProperty("persist.models", provider.getModels());
+		} finally {
+			await runtime.close();
+			vi.unstubAllEnvs();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
 
 describe("native Pi provider", () => {
 	it("passes transcript instructions through to the ACP prompt", async () => {

@@ -30,6 +30,28 @@ afterEach(() => {
 	for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
+describe("context window configuration", () => {
+	function configFile() {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-context-window-"));
+		directories.push(directory);
+		return path.join(directory, "config.json");
+	}
+
+	it.each([65_537, 600_000, 1_000_000])("preserves a valid %i-token override when writing other settings", (contextWindow) => {
+		const file = configFile();
+		fs.writeFileSync(file, JSON.stringify({ contextWindow }));
+		expect(loadConfig(file).contextWindow).toBe(contextWindow);
+		saveToolActivityMode("off", file);
+		expect(loadConfig(file)).toMatchObject({ contextWindow, toolActivity: "off" });
+	});
+
+	it.each([-1, 0, 65_535, 65_536, 600_000.5, 1_000_001, "600000", null, true])("rejects %j instead of defaulting silently", (contextWindow) => {
+		const file = configFile();
+		fs.writeFileSync(file, JSON.stringify({ contextWindow }));
+		expect(() => loadConfig(file)).toThrow(`Invalid contextWindow in ${file}: expected an integer from 65537 to 1000000.`);
+	});
+});
+
 describe("permission configuration", () => {
 	it("defaults to yolo and persists an explicit safer mode", () => {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-config-"));
