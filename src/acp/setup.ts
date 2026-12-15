@@ -12,6 +12,7 @@ import { resolveAntigravityAcpLaunch, type AntigravityLaunch } from "./antigravi
 import { fileBackedAcpEnvironment, providerAcpDirectory } from "./credential-storage.js";
 import { AntigravityAcpConnection } from "./connection.js";
 import { AntigravityAcpError } from "./errors.js";
+import { INSTALL_TIMEOUT_MS, withInstallLock } from "./install-lock.js";
 import { runtimeSetupError } from "./setup-errors.js";
 import {
 	compareRuntimeVersions,
@@ -27,11 +28,8 @@ import {
 const execFileAsync = promisify(execFile);
 const REGISTRY_URL =
 	"https://raw.githubusercontent.com/agentclientprotocol/registry/main/antigravity-acp/agent.json";
-const INSTALL_TIMEOUT_MS = 45 * 60_000;
 const VALIDATION_TIMEOUT_MS = 90_000;
 const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60_000;
-const LOCK_POLL_MS = 250;
-const LOCK_STALE_MS = INSTALL_TIMEOUT_MS + 5 * 60_000;
 let inFlight: Promise<void> | undefined;
 // Per-process memo: a failed or completed update check is not retried before the next interval.
 let nextUpdateCheckAt = 0;
@@ -647,57 +645,6 @@ function runtimeRoot(): string {
 	return path.join(os.homedir(), ".local", "opt", "agy-acp");
 }
 
-async function withInstallLock<T>(root: string, operation: () => Promise<T>): Promise<T> {
-	fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-	const lock = path.join(root, ".update-lock");
-	const deadline = Date.now() + INSTALL_TIMEOUT_MS;
-	for (;;) {
-		try {
-			fs.mkdirSync(lock, { mode: 0o700 });
-			fs.writeFileSync(path.join(lock, "owner.json"), JSON.stringify({ pid: process.pid, createdAt: Date.now() }), {
-				mode: 0o600,
-			});
-			break;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			if (isStaleLock(lock)) {
-				fs.rmSync(lock, { recursive: true, force: true });
-				continue;
-			}
-			if (Date.now() >= deadline) throw new Error("Timed out waiting for another ACP runtime update");
-			await delay(LOCK_POLL_MS);
-		}
-	}
-	try {
-		return await operation();
-	} finally {
-		fs.rmSync(lock, { recursive: true, force: true });
-	}
-}
-
-function isStaleLock(lock: string): boolean {
-	try {
-		const value = JSON.parse(fs.readFileSync(path.join(lock, "owner.json"), "utf8")) as {
-			pid?: unknown;
-			createdAt?: unknown;
-		};
-		if (typeof value.createdAt !== "number" || Date.now() - value.createdAt > LOCK_STALE_MS) return true;
-		if (typeof value.pid !== "number") return true;
-		try {
-			process.kill(value.pid, 0);
-			return false;
-		} catch {
-			return true;
-		}
-	} catch {
-		try {
-			return Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS;
-		} catch {
-			return true;
-		}
-	}
-}
-
 export function repairRuntimeExecutablePermissions(
 	directory: string,
 	platform: NodeJS.Platform = process.platform,
@@ -822,11 +769,4 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
 	} finally {
 		reader.releaseLock();
 	}
-}
-
-function delay(ms: number): Promise<void> {
-	return new Promise((resolve) => {
-		const timer = setTimeout(resolve, ms);
-		timer.unref?.();
-	});
 }
