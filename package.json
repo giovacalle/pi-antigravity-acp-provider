@@ -1,6 +1,6 @@
 {
   "name": "pi-antigravity-acp-provider",
-  "version": "0.1.26",
+  "version": "0.1.27",
   "description": "First-class Google Antigravity ACP provider for Pi",
   "type": "module",
   "license": "MIT",
@@ -65,20 +65,20 @@
     "access": "public"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.12.1",
+    "@agentclientprotocol/sdk": "2.15.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "proper-lockfile": "4.1.2",
     "unzipper": "0.12.5",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-coding-agent": "1.8.0",
-    "@types/node": "24.19.4",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@types/node": "24.19.5",
     "@types/proper-lockfile": "4.1.4",
     "@types/unzipper": "0.10.11",
     "esbuild": "0.28.2",
-    "typebox": "1.4.7",
+    "typebox": "1.4.9",
     "typescript": "7.0.2",
     "vitest": "5.1.2"
   },

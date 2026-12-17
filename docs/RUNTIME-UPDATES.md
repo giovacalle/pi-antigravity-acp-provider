@@ -4,7 +4,7 @@ The provider installs Google Antigravity ACP separately from the npm package. Ma
 
 ## Trust model
 
-The official ACP registry identifies Google's current release and download URLs, but it does not publish checksums. The provider therefore does not execute a registry artifact based on the registry URL alone.
+The official ACP registry identifies Google's current release and download URLs, but not every distribution includes checksums. The provider therefore does not execute a registry artifact based on the registry URL alone.
 
 `runtime-manifest.json` is an Ed25519-signed release catalog containing, per platform:
 
@@ -48,7 +48,9 @@ For setup rather than an explicit forced update, `ensureAntigravityAcpReady(onPr
 
 ## Publishing new runtime metadata
 
-The scheduled `update-runtime-manifest.yml` workflow checks the official registry daily. When it sees a new version, it downloads every platform archive, computes SHA-256 and decoded archive size, verifies the exact two-file layout, records member sizes, signs the updated catalog, tests signature verification, and commits only `runtime-manifest.json` on a dedicated automation branch. It opens a PR, explicitly dispatches CI on that branch, and merges only after both supported Node checks pass on the exact PR head through normal main-branch protection. It never pushes directly to main or bypasses checks. See [MAINTENANCE.md](MAINTENANCE.md) for permissions and safe publication checks.
+The scheduled `update-runtime-manifest.yml` workflow checks the official registry daily. For a new compatible two-file ZIP release, it downloads every platform archive, computes SHA-256 and decoded archive size, verifies the exact two-file layout, records member sizes, signs the updated catalog, tests signature verification, and commits only `runtime-manifest.json` on a dedicated automation branch. It opens a PR, explicitly dispatches CI on that branch, and merges only after both supported Node checks pass on the exact PR head through normal main-branch protection. It never pushes directly to main or bypasses checks. See [MAINTENANCE.md](MAINTENANCE.md) for permissions and safe publication checks.
+
+When the registry lists the native Antigravity CLI instead, the updater reports the release as pending managed support and leaves the signed catalog unchanged. Native tarballs and Windows executables are not downloaded, signed, or published by this workflow. Existing clients keep their approved ZIP fallback, and an independently installed native CLI remains a separate runtime option. Unexpected or mixed native package metadata still fails the refresh.
 
 The repository must define the Actions secret `ACP_RUNTIME_MANIFEST_PRIVATE_KEY` containing the Ed25519 private key corresponding to the public key in `src/acp/runtime-manifest.ts`. The private key must never be committed.
 

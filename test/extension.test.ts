@@ -91,6 +91,47 @@ describe("extension entry point", () => {
 		expect([...pi.commands.keys()]).toEqual(["antigravity-acp", "gemini-acp"]);
 	});
 
+	it.each(["active", "reload", "quit", "rejected"] as const)("does not block session_start on the advisory update check (%s)", async (outcome) => {
+		const { pi, ctx } = await load("notify-session");
+		const { saveRuntimeUpdateMode } = await import("../src/config.js");
+		const setup = await import("../src/acp/setup.js");
+		saveRuntimeUpdateMode("notify");
+		type Update = Awaited<ReturnType<typeof setup.checkAntigravityAcpUpdate>>;
+		let resolveCheck!: (value: Update) => void;
+		let rejectCheck!: (reason: Error) => void;
+		const check = new Promise<Update>((resolve, reject) => {
+			resolveCheck = resolve;
+			rejectCheck = reject;
+		});
+		const spy = vi.spyOn(setup, "checkAntigravityAcpUpdate").mockReturnValue(check);
+		const nextTick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+		const startup = pi.emit("session_start", { reason: "startup" }, ctx);
+		try {
+			expect(await Promise.race([startup.then(() => "ready"), nextTick().then(() => "pending")])).toBe("ready");
+			expect(spy).toHaveBeenCalledTimes(1);
+			expect(ctx.ui.notify).not.toHaveBeenCalled();
+			if (outcome === "reload" || outcome === "quit") {
+				const shutdown = pi.emit("session_shutdown", { reason: outcome }, ctx);
+				loaded.pop();
+				expect(await Promise.race([shutdown.then(() => "done"), nextTick().then(() => "pending")])).toBe("done");
+			}
+		} finally {
+			if (outcome === "rejected") rejectCheck(new Error("offline"));
+			else resolveCheck({ latestVersion: "2.0.0", approvedVersion: "2.0.0", updateAvailable: true, approvalPending: false, managed: true });
+			await startup;
+			await nextTick();
+		}
+
+		if (outcome === "active") {
+			expect(ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(
+				"Antigravity ACP 2.0.0 is available. Run /antigravity-acp update.", "info",
+			);
+		} else {
+			expect(ctx.ui.notify).not.toHaveBeenCalled();
+		}
+	});
+
 	it("scopes helper tools by provider and permission mode without replacing other tools", async () => {
 		const { pi, ctx } = await load("tools");
 		const otherModel = { ...model, provider: "other" };

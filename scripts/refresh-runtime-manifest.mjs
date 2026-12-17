@@ -16,6 +16,16 @@ import {
 
 const REGISTRY_URL =
 	"https://raw.githubusercontent.com/agentclientprotocol/registry/main/antigravity-acp/agent.json";
+// Detect the native CLI layout without making it a trusted download source.
+const NATIVE_CLI_ROOT = "https://storage.googleapis.com/antigravity-public/antigravity-cli/";
+const NATIVE_CLI_PACKAGES = {
+	"darwin-aarch64": ["darwin-arm", "cli_mac_arm64.tar.gz"],
+	"darwin-x86_64": ["darwin-x64", "cli_mac_x64.tar.gz"],
+	"linux-aarch64": ["linux-arm", "cli_linux_arm64.tar.gz"],
+	"linux-x86_64": ["linux-x64", "cli_linux_x64.tar.gz"],
+	"windows-aarch64": ["windows-arm", "cli_windows_arm64.exe"],
+	"windows-x86_64": ["windows-x64", "cli_windows_x64.exe"],
+};
 const MAX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024;
 const manifestPath = path.resolve(process.argv[2] ?? "runtime-manifest.json");
 const response = await fetch(REGISTRY_URL, { signal: AbortSignal.timeout(30_000) });
@@ -28,6 +38,37 @@ if (!entries || typeof entries !== "object") throw new Error("Registry binary di
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 if (manifest.releases.some((release) => release.version === version)) {
 	console.log(`Antigravity ACP ${version} is already present in the signed manifest.`);
+	process.exit(0);
+}
+
+const supportedEntries = Object.entries(entries).filter(([platform]) => isRuntimePlatform(platform));
+if (supportedEntries.some(([, entry]) => typeof entry?.archive === "string" && entry.archive.startsWith(NATIVE_CLI_ROOT))) {
+	if (registry.id !== "antigravity-acp") throw new Error("Unexpected native CLI registry identity");
+	let build;
+	for (const [platform, entry] of supportedEntries) {
+		const [directory, filename] = NATIVE_CLI_PACKAGES[platform];
+		const prefix = `${NATIVE_CLI_ROOT}${version}-`;
+		const suffix = `/${directory}/${filename}`;
+		const archive = entry?.archive;
+		const buildId = typeof archive === "string" && archive.startsWith(prefix) && archive.endsWith(suffix)
+			? archive.slice(prefix.length, -suffix.length)
+			: "";
+		const command = platform.startsWith("windows-") ? `./${filename}` : "./antigravity";
+		const args = entry?.args;
+		if (
+			!buildId || /[^0-9]/u.test(buildId) ||
+			(build !== undefined && buildId !== build) ||
+			entry?.cmd !== command ||
+			typeof entry?.sha256 !== "string" ||
+			entry.sha256.length !== 64 || /[^a-f0-9]/u.test(entry.sha256) ||
+			(args !== undefined && (!Array.isArray(args) || args.length !== 2 ||
+				args[0] !== "acp" || args[1] !== "--process-per-session"))
+		) throw new Error(`Unexpected native CLI registry metadata for ${platform}`);
+		build = buildId;
+	}
+	// The public signed catalog also serves existing installers that only
+	// understand the two-file ACP ZIP. Do not publish an incompatible entry.
+	console.log(`::warning::Antigravity CLI ${version} is pending managed support. Keeping the signed catalog unchanged.`);
 	process.exit(0);
 }
 

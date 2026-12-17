@@ -72,6 +72,7 @@ export function buildPromptParts(
 	fresh: boolean,
 	unseenStart?: number,
 	replayFrom?: number,
+	toolReference?: string,
 ): PromptParts {
 	const latestIndex = findLatestUserIndex(context.messages);
 	if (latestIndex < 0) throw new AntigravityAcpError("invalid_input", "No user message to send to Antigravity ACP");
@@ -138,14 +139,25 @@ export function buildPromptParts(
 	if (instructionBytes + tailBytes(withoutHistory) > MAX_PROMPT_BYTES) {
 		throw new AntigravityAcpError("invalid_input", `Pi instructions and current request do not fit in ${MAX_PROMPT_BYTES} bytes; shorten them rather than truncating the request`);
 	}
-	const withHistory = tail(true);
-	const historyBudget = MAX_PROMPT_BYTES - instructionBytes - tailBytes(withHistory) -
+	const withContext = tail(true);
+	const withContextBytes = tailBytes(withContext);
+	const historyBudget = MAX_PROMPT_BYTES - instructionBytes - withContextBytes -
 		(instructions ? utf8Bytes(REQUEST_BOUNDARY) : 0);
 	const history = boundedSection(fresh ? HISTORY_HEADING : DELTA_HEADING, entries, historyBudget);
-	const contextText = [instructionSection, history].filter(Boolean).join(REQUEST_BOUNDARY);
-	const prompt = history ? withHistory : withoutHistory;
+	let contextText = [instructionSection, history].filter(Boolean).join(REQUEST_BOUNDARY);
+	let prompt = history ? withContext : withoutHistory;
+	if (!contextText && prompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
+
+	// Schema guidance uses spare bytes only; never shrink the retained history to fit it.
+	if (fresh && toolReference) {
+		const section = instructionSection ? `${instructionSection}\n\n${toolReference}` : toolReference;
+		const candidate = history ? `${section}${REQUEST_BOUNDARY}${history}` : section;
+		if (utf8Bytes(candidate) + withContextBytes <= MAX_PROMPT_BYTES) {
+			contextText = candidate;
+			prompt = withContext;
+		}
+	}
 	if (contextText) prompt.unshift(contextResource(fresh ? "context" : "external-delta", contextText));
-	if (prompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
 	return { prompt, messageCount: context.messages.length };
 }
 

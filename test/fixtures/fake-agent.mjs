@@ -414,7 +414,7 @@ for await (const line of rl) {
 			} });
 			continue;
 		}
-		if (text === "emit tool activity") {
+		if (params.prompt.at(-1)?.text === "emit tool activity") {
 			notify({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Reasoning" } });
 			notify({
 				sessionUpdate: "plan",

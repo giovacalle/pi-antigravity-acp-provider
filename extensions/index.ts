@@ -366,7 +366,9 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 		description: "Deprecated alias for /antigravity-acp",
 	});
 
-	pi.on("session_start", async (_event, ctx) => {
+	let updateCheckGeneration = 0;
+	pi.on("session_start", (_event, ctx) => {
+		const generation = ++updateCheckGeneration;
 		syncHelperTools(ctx.model?.provider);
 		modelRegistry = ctx.modelRegistry;
 		runtime.setSessionCwd(ctx.sessionManager.getSessionId(), ctx.cwd);
@@ -379,8 +381,9 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			}
 		});
 		if (runtime.usesNativeCli || loadConfig().runtimeUpdates !== "notify") return;
-		try {
-			const update = await checkAntigravityAcpUpdate();
+		// Pi awaits session_start before accepting input. This advisory check can use the network.
+		void checkAntigravityAcpUpdate().then((update) => {
+			if (generation !== updateCheckGeneration) return;
 			if (update.approvalPending) {
 				ctx.ui.notify(
 					`Antigravity ACP ${update.latestVersion} is published but is still awaiting a signed runtime manifest.`,
@@ -394,9 +397,9 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 					"info",
 				);
 			}
-		} catch {
-			// Update checks are advisory and must not interrupt Pi startup.
-		}
+		}).catch(() => {
+			// Failed advisory checks must not affect the session.
+		});
 	});
 
 	pi.on("model_select", (event) => syncHelperTools(event.model.provider));
@@ -416,6 +419,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {
+		++updateCheckGeneration;
 		unsubscribeQuota();
 		await runtime.closeSession(ctx.sessionManager.getSessionId());
 		await releaseSharedRuntime(shared, event.reason);

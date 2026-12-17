@@ -17,10 +17,13 @@ import { projectToolSchema } from "./schema.js";
 
 const BODY_LIMIT = 1024 * 1024;
 const DEFAULT_PROGRESS_KEEPALIVE_MS = 15_000;
+const MAX_VALIDATION_ERRORS = 6;
+const MAX_EXPECTED_SCHEMA_CHARS = 1_500;
+const DEFAULT_TOOL_SUMMARY_MAX_BYTES = 8_192;
 // Antigravity's MCP client ends every tool call after 180 s ("MCP tool call to server ... timed out
-// after 3m0s"), and ACP offers no way to raise it. A longer bash `timeout` only loses the output, so
-// the bridge lowers it to leave room for returning the result. Progress keepalives are not known to
-// reset that deadline.
+// after 3m0s"), and ACP offers no way to raise it. A longer or omitted bash `timeout` only loses
+// the output and strands the Pi turn, so the bridge caps it to leave room for returning the result.
+// Progress keepalives are not known to reset that deadline.
 export const BASH_TIMEOUT_CAP_SECONDS = 150;
 // Pi's built-in bash takes seconds and rejects a timeout whose milliseconds exceed setTimeout's limit.
 export const PI_BASH_MAX_TIMEOUT_SECONDS = 2_147_483_647 / 1000;
@@ -77,17 +80,62 @@ export class PiMcpBridge {
 	readonly fingerprint: string;
 	readonly omissions: ToolOmission[] = [];
 	private readonly token = crypto.randomUUID().replaceAll("-", "");
+	private readonly expectedBearer: Buffer;
 	private readonly tools: BridgeTool[];
+	private readonly toolsByName: Map<string, BridgeTool>;
+	private readonly listedToolsResponse: {
+		tools: Array<{
+			name: string;
+			description: string;
+			inputSchema: { type: "object"; properties?: Record<string, object> };
+		}>;
+	};
 	private server: ReturnType<typeof createServer> | undefined;
 	private url: string | undefined;
 
 	constructor(private readonly options: PiMcpBridgeOptions) {
+		this.expectedBearer = Buffer.from(`Bearer ${this.token}`);
 		this.tools = projectTools(options.tools, this.omissions);
+		this.toolsByName = new Map(this.tools.map((tool) => [tool.mcpName, tool]));
+		this.listedToolsResponse = {
+			tools: this.tools.map((tool) => ({
+				name: tool.mcpName,
+				description: tool.description,
+				inputSchema: tool.inputSchema as { type: "object"; properties?: Record<string, object> },
+			})),
+		};
 		this.fingerprint = projectionFingerprint(this.tools, this.omissions);
 	}
 
 	get empty(): boolean {
 		return this.tools.length === 0;
+	}
+
+	/** Compact parameter reference for lazy-loaded MCP tools so models do not guess schemas blind. */
+	toolParameterSummary(maxBytes = DEFAULT_TOOL_SUMMARY_MAX_BYTES): string {
+		if (this.tools.length === 0) return "";
+		const header =
+			"# Pi bridged MCP tool parameters\n\nFor lazy-loaded tools on MCP server `pi-bridge`, pass these exact `Arguments` shapes to `call_mcp_tool`:";
+		const lines = [header];
+		let bytes = Buffer.byteLength(header, "utf8");
+		for (let index = 0; index < this.tools.length; index++) {
+			const tool = this.tools[index]!;
+			const line = `- ${tool.mcpName}: ${formatCompactSchema(tool.inputSchema)}`;
+			const remainingAfter = this.tools.length - index - 1;
+			const nextTrailer = remainingAfter > 0
+				? `\n- ... (+${remainingAfter} more ${remainingAfter === 1 ? "tool" : "tools"}; inspect mcp/pi-bridge/*.json)`
+				: "";
+			const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+			if (bytes + lineBytes + Buffer.byteLength(nextTrailer, "utf8") > maxBytes) {
+				if (lines.length === 1) return "";
+				const omitted = this.tools.length - index;
+				lines.push(`- ... (+${omitted} more ${omitted === 1 ? "tool" : "tools"}; inspect mcp/pi-bridge/*.json)`);
+				break;
+			}
+			lines.push(line);
+			bytes += lineBytes;
+		}
+		return lines.join("\n");
 	}
 
 	async start(): Promise<AcpMcpServer | undefined> {
@@ -136,7 +184,7 @@ export class PiMcpBridge {
 			response.writeHead(405).end();
 			return;
 		}
-		if (!validBearerToken(request.headers.authorization, this.token)) {
+		if (!validBearerToken(request.headers.authorization, this.expectedBearer)) {
 			response.writeHead(401).end();
 			return;
 		}
@@ -145,22 +193,14 @@ export class PiMcpBridge {
 			{ name: "pi-antigravity-acp-tools", version: PACKAGE_VERSION },
 			{ capabilities: { tools: {} } },
 		);
-		protocol.setRequestHandler(ListToolsRequestSchema, () => ({
-			tools: this.tools.map((tool) => ({
-				name: tool.mcpName,
-				description: tool.description,
-				inputSchema: tool.inputSchema as { type: "object"; properties?: Record<string, object> },
-			})),
-		}));
+		protocol.setRequestHandler(ListToolsRequestSchema, () => this.listedToolsResponse);
 		protocol.setRequestHandler(CallToolRequestSchema, async (call, extra) => {
-			const tool = this.tools.find((candidate) => candidate.mcpName === call.params.name);
+			const tool = this.toolsByName.get(call.params.name);
 			if (!tool) return toolError("Unknown or inactive Pi tool");
 			const args = call.params.arguments ?? {};
 			try {
 				if (!Value.Check(tool.originalSchema, args)) {
-					return toolError(
-						`Arguments failed the original Pi tool schema: ${schemaErrors(tool.originalSchema, args)}`,
-					);
+					return toolError(formatSchemaValidationError(tool, args));
 				}
 			} catch {
 				return toolError("The original Pi tool schema could not validate these arguments");
@@ -198,9 +238,14 @@ export class PiMcpBridge {
 			}
 			try {
 				// Values Pi's bash rejects pass through unchanged, so Pi still rejects them.
-				const requested = tool.piName === "bash" ? args.timeout : undefined;
-				if (typeof requested !== "number" || requested <= BASH_TIMEOUT_CAP_SECONDS ||
-					requested > PI_BASH_MAX_TIMEOUT_SECONDS || this.options.isBuiltinTool?.("bash") !== true) {
+				// Omitted or >150 s timeouts on Pi's built-in bash are capped at 150 s so Pi finishes
+				// before Antigravity's 180 s MCP deadline strands the turn.
+				const isBuiltinBash = tool.piName === "bash" && this.options.isBuiltinTool?.("bash") === true;
+				const requested = isBuiltinBash ? args.timeout : undefined;
+				const omittedTimeout = isBuiltinBash && requested === undefined;
+				const oversizedTimeout = isBuiltinBash && typeof requested === "number" &&
+					requested > BASH_TIMEOUT_CAP_SECONDS && requested <= PI_BASH_MAX_TIMEOUT_SECONDS;
+				if (!omittedTimeout && !oversizedTimeout) {
 					return await this.options.onCall({ id: crypto.randomUUID(), name: tool.piName, arguments: args });
 				}
 				const result = await this.options.onCall({
@@ -208,8 +253,15 @@ export class PiMcpBridge {
 					name: tool.piName,
 					arguments: { ...args, timeout: BASH_TIMEOUT_CAP_SECONDS },
 				});
-				const note = `Bridge note: timeout ${requested} s lowered to ${BASH_TIMEOUT_CAP_SECONDS} s, because Antigravity ends a tool call after 180 s. Run longer work in the background with a log file and read it back.`;
-				return { ...result, content: [{ type: "text", text: note }, ...result.content] };
+				if (oversizedTimeout) {
+					const note = `Bridge note: timeout ${requested} s lowered to ${BASH_TIMEOUT_CAP_SECONDS} s, because Antigravity ends a tool call after 180 s. Run longer work in the background with a log file and read it back.`;
+					return { ...result, content: [{ type: "text", text: note }, ...result.content] };
+				}
+				if (result.isError && resultTimedOut(result)) {
+					const note = `Bridge note: default bash timeout was capped at ${BASH_TIMEOUT_CAP_SECONDS} s, because Antigravity ends a tool call after 180 s. Run longer work in the background with a log file and read it back.`;
+					return { ...result, content: [{ type: "text", text: note }, ...result.content] };
+				}
+				return result;
 			} finally {
 				extra.signal.removeEventListener("abort", stopKeepalive);
 				stopKeepalive();
@@ -267,25 +319,79 @@ async function readJson(request: IncomingMessage): Promise<unknown> {
 		if (size > BODY_LIMIT) throw new AntigravityAcpError("invalid_input", "MCP request body is too large");
 		chunks.push(bytes);
 	}
-	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	const text = chunks.length === 1 ? chunks[0]!.toString("utf8") : Buffer.concat(chunks).toString("utf8");
+	return JSON.parse(text);
 }
 
-function validBearerToken(header: string | undefined, token: string): boolean {
+function validBearerToken(header: string | undefined, expected: Buffer): boolean {
 	const actual = Buffer.from(header ?? "");
-	const expected = Buffer.from(`Bearer ${token}`);
 	return actual.byteLength === expected.byteLength && timingSafeEqual(actual, expected);
 }
 
 // Paths and schema messages only: argument values may hold secrets or huge content.
-function schemaErrors(schema: Tool["parameters"], value: unknown): string {
-	const details: string[] = [];
-	for (const error of Value.Errors(schema, value)) {
-		details.push(`${error.instancePath || "(root)"}: ${error.message}`);
-		if (details.length === 3) break;
-	}
-	return details.join("; ").slice(0, 300);
-}
-
 function toolError(text: string): CallToolResult {
 	return { content: [{ type: "text", text }], isError: true };
+}
+
+function resultTimedOut(result: CallToolResult): boolean {
+	return result.content.some(
+		(block) => block.type === "text" && /timed out/iu.test(block.text),
+	);
+}
+
+function formatSchemaValidationError(tool: BridgeTool, args: unknown): string {
+	const issues: string[] = [];
+	const seen = new Set<string>();
+	try {
+		for (const error of Value.Errors(tool.originalSchema, args)) {
+			const location = error.instancePath || "/";
+			const detail = `${location}: ${error.message}`;
+			if (seen.has(detail)) continue;
+			seen.add(detail);
+			issues.push(detail);
+			if (issues.length >= MAX_VALIDATION_ERRORS) break;
+		}
+	} catch {
+		// Fall back to the expected parameter summary below if error iteration fails.
+	}
+	let expected = formatCompactSchema(tool.inputSchema);
+	if (expected.length > MAX_EXPECTED_SCHEMA_CHARS) {
+		expected = `${expected.slice(0, MAX_EXPECTED_SCHEMA_CHARS - 3)}...`;
+	}
+	const details = issues.length > 0 ? ` (${issues.join("; ")})` : "";
+	return `Arguments failed the original Pi tool schema for ${tool.mcpName}${details}. Expected arguments: ${expected}`;
+}
+
+export function formatCompactSchema(schema: unknown, depth = 0): string {
+	if (depth > 4) return "...";
+	if (!schema || typeof schema !== "object") return "unknown";
+	const node = schema as Record<string, unknown>;
+	if (node.const !== undefined) return JSON.stringify(node.const);
+	if (Array.isArray(node.enum) && node.enum.length > 0) {
+		return node.enum.map((value) => JSON.stringify(value)).join("|");
+	}
+	if (Array.isArray(node.anyOf) && node.anyOf.length > 0) {
+		return node.anyOf.map((item) => formatCompactSchema(item, depth + 1)).join("|");
+	}
+	if (Array.isArray(node.oneOf) && node.oneOf.length > 0) {
+		return node.oneOf.map((item) => formatCompactSchema(item, depth + 1)).join("|");
+	}
+	if (Array.isArray(node.allOf) && node.allOf.length > 0) {
+		return node.allOf.map((item) => formatCompactSchema(item, depth + 1)).join("&");
+	}
+	if (node.type === "array") {
+		const inner = node.items ? formatCompactSchema(node.items, depth + 1) : "unknown";
+		return inner.includes("|") || inner.includes("&") ? `(${inner})[]` : `${inner}[]`;
+	}
+	if (node.type === "object" && node.properties && typeof node.properties === "object") {
+		const required = new Set(
+			Array.isArray(node.required) ? node.required.filter((key): key is string => typeof key === "string") : [],
+		);
+		const entries = Object.entries(node.properties as Record<string, unknown>).map(
+			([key, value]) => `${key}${required.has(key) ? "" : "?"}: ${formatCompactSchema(value, depth + 1)}`,
+		);
+		return `{${entries.join(", ")}}`;
+	}
+	if (Array.isArray(node.type)) return node.type.join("|");
+	return typeof node.type === "string" ? node.type : "unknown";
 }

@@ -36,18 +36,23 @@ export function boundedNdjsonStream(
 					if (done) break;
 					if (!value || value.byteLength === 0) continue;
 					pending = appendBytes(pending, value);
-					if (pending.byteLength > maxFrameBytes && pending.indexOf(0x0a) < 0) {
-						throw new Error(`ACP frame exceeds ${maxFrameBytes} bytes`);
-					}
 
+					let offset = 0;
 					let newline: number;
-					while ((newline = pending.indexOf(0x0a)) >= 0) {
-						const frame = pending.subarray(0, newline);
-						pending = pending.slice(newline + 1);
+					while ((newline = pending.indexOf(0x0a, offset)) >= 0) {
+						const frame = pending.subarray(offset, newline);
+						offset = newline + 1;
 						if (frame.byteLength > maxFrameBytes) {
 							throw new Error(`ACP frame exceeds ${maxFrameBytes} bytes`);
 						}
 						enqueueFrame(frame, decoder, controller, options.onCompatibilityNoise);
+					}
+					const remaining = pending.byteLength - offset;
+					if (remaining > maxFrameBytes) {
+						throw new Error(`ACP frame exceeds ${maxFrameBytes} bytes`);
+					}
+					if (offset > 0) {
+						pending = remaining === 0 ? new Uint8Array(0) : pending.slice(offset);
 					}
 				}
 

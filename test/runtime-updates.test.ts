@@ -18,8 +18,16 @@ const manifest = readBundledRuntimeManifest();
 const approved = latestManifestRelease(manifest);
 const platform = platformKey();
 const asset = approved.platforms[platform]!;
-const pendingVersion = "999.0.0";
-const pendingArchive = "https://dl.google.com/agy-extensions/releases/pending-999.0.0.zip";
+const pendingVersion = "1.5.29";
+const pendingRoot = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/";
+const pendingPackages: Record<string, string> = {
+	"darwin-aarch64": "darwin-arm/cli_mac_arm64.tar.gz",
+	"darwin-x86_64": "darwin-x64/cli_mac_x64.tar.gz",
+	"linux-aarch64": "linux-arm/cli_linux_arm64.tar.gz",
+	"linux-x86_64": "linux-x64/cli_linux_x64.tar.gz",
+	"windows-aarch64": "windows-arm/cli_windows_arm64.exe",
+	"windows-x86_64": "windows-x64/cli_windows_x64.exe",
+};
 let home: string;
 let root: string;
 let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
@@ -37,7 +45,7 @@ beforeEach(() => {
 		if (String(url).endsWith("/antigravity-acp/agent.json")) {
 			return Response.json({
 				version: pendingVersion,
-				distribution: { binary: { [platform]: { archive: pendingArchive } } },
+				distribution: { binary: { [platform]: { archive: pendingRoot + pendingPackages[platform] } } },
 			});
 		}
 		if (url === asset.archive) return new Response("corrupt archive");
@@ -78,7 +86,7 @@ function seedRelease(directory: string, version = approved.version): string {
 }
 
 function archiveRequests(): string[] {
-	return fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith("https://dl.google.com/"));
+	return fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith("https://dl.google.com/") || url.startsWith(pendingRoot));
 }
 
 describe("explicit updates during signed catalog lag", () => {
@@ -145,7 +153,7 @@ describe("explicit updates during signed catalog lag", () => {
 		expect(fs.realpathSync(path.join(root, "current"))).toBe(path.dirname(binary));
 	});
 
-	it.each([approved.version, "998.0.0"])("retains an installed runtime at %s without downgrading", async (version) => {
+	it.each([approved.version, "999.0.0"])("retains an installed runtime at %s without downgrading", async (version) => {
 		const binary = seedRelease(path.join(root, "current"), version);
 		const before = JSON.parse(fs.readFileSync(path.join(root, "current", "install-integrity.json"), "utf8"));
 

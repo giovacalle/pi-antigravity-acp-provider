@@ -36,6 +36,10 @@ describe("PiMcpBridge", () => {
 			expect(catalog.tools.map((tool) => tool.name)).toEqual(["pi_echo"]);
 			const invalid = await client.callTool({ name: "pi_echo", arguments: { text: 7 } });
 			expect(invalid.isError).toBe(true);
+			const invalidText = (invalid.content as { type: string; text: string }[])[0]?.text ?? "";
+			expect(invalidText).toContain("pi_echo");
+			expect(invalidText).toContain("/text:");
+			expect(invalidText).toContain("Expected arguments: {text: string}");
 			expect(onCall).not.toHaveBeenCalled();
 			const valid = await client.callTool({ name: "pi_echo", arguments: { text: "hello" } });
 			expect(valid.content).toEqual([{ type: "text", text: "hello" }]);
@@ -173,10 +177,97 @@ describe("PiMcpBridge", () => {
 			}
 		});
 
-		it("leaves an omitted timeout untouched", async () => {
+		it("defaults an omitted timeout on Pi's built-in bash to 150 s and notes only if it times out", async () => {
 			const call = await callBridge(builtin, "pi_bash", { command: "make test" });
-			expect(call).toEqual({ sent: { command: "make test" }, content: [{ type: "text", text: "done" }] });
+			expect(call).toEqual({ sent: { command: "make test", timeout: 150 }, content: [{ type: "text", text: "done" }] });
+
+			const nonBuiltin = await callBridge(() => false, "pi_bash", { command: "make test" });
+			expect(nonBuiltin).toEqual({ sent: { command: "make test" }, content: [{ type: "text", text: "done" }] });
+
+			const onTimeout = vi.fn(async (_invocation: PiToolInvocation) => ({
+				content: [{ type: "text" as const, text: "Command timed out after 150 seconds" }],
+				isError: true,
+			}));
+			const bridge = new PiMcpBridge({ tools: bashTools, onCall: onTimeout, isBuiltinTool: builtin });
+			const descriptor = await bridge.start();
+			if (!descriptor || !("url" in descriptor)) throw new Error("bridge did not start");
+			const headers = Object.fromEntries(descriptor.headers.map((header) => [header.name, header.value]));
+			const client = new Client({ name: "timeout-note-test", version: "1" }, { capabilities: {} });
+			const transport = new StreamableHTTPClientTransport(new URL(descriptor.url), { requestInit: { headers } });
+			try {
+				await client.connect(transport as Parameters<typeof client.connect>[0]);
+				const result = await client.callTool({ name: "pi_bash", arguments: { command: "sleep 300" } });
+				expect(result.isError).toBe(true);
+				const content = result.content as { type: string; text: string }[];
+				expect(content[0]!.text).toContain("default bash timeout was capped at 150 s");
+				expect(content[1]!.text).toContain("timed out");
+			} finally {
+				await client.close();
+				await bridge.close();
+			}
 		});
+	});
+
+	it("reports actionable schema errors and builds a compact parameter summary for lazy tools", async () => {
+		const complexTools: Tool[] = [
+			{
+				name: "edit",
+				description: "Edit a file",
+				parameters: Type.Object({
+					path: Type.String(),
+					edits: Type.Array(Type.Object({ oldText: Type.String(), newText: Type.String() })),
+				}),
+			},
+			{
+				name: "explore",
+				description: "Explore codebase",
+				parameters: Type.Object({
+					task: Type.String(),
+					path: Type.Optional(Type.String()),
+				}),
+			},
+			{
+				name: "fetch_content",
+				description: "Fetch web content",
+				parameters: Type.Object({
+					url: Type.Optional(Type.String()),
+					mode: Type.Optional(Type.Union([Type.Literal("readable"), Type.Literal("raw")])),
+					prompt: Type.Optional(Type.String()),
+				}),
+			},
+		];
+		const onCall = vi.fn(async () => ({ content: [{ type: "text" as const, text: "ok" }] }));
+		const bridge = new PiMcpBridge({ tools: complexTools, onCall });
+		const summary = bridge.toolParameterSummary();
+		expect(summary).toContain("- pi_edit: {path: string, edits: {oldText: string, newText: string}[]}");
+		expect(summary).toContain("- pi_explore: {task: string, path?: string}");
+		expect(summary).toContain('- pi_fetch_content: {url?: string, mode?: "readable"|"raw", prompt?: string}');
+		const bounded = bridge.toolParameterSummary(300);
+		expect(bounded).toContain("pi_edit");
+		expect(bounded).not.toContain("pi_fetch_content");
+		expect(bounded).toContain("more tool");
+		expect(Buffer.byteLength(bounded, "utf8")).toBeLessThanOrEqual(300);
+
+		const descriptor = await bridge.start();
+		if (!descriptor || !("url" in descriptor)) throw new Error("bridge did not start");
+		const headers = Object.fromEntries(descriptor.headers.map((header) => [header.name, header.value]));
+		const client = new Client({ name: "schema-err-test", version: "1" }, { capabilities: {} });
+		const transport = new StreamableHTTPClientTransport(new URL(descriptor.url), { requestInit: { headers } });
+		try {
+			await client.connect(transport as Parameters<typeof client.connect>[0]);
+			const invalid = await client.callTool({
+				name: "pi_edit",
+				arguments: { path: "a.rs", oldText: "x", newText: "y" },
+			});
+			expect(invalid.isError).toBe(true);
+			const text = (invalid.content as { type: string; text: string }[])[0]?.text ?? "";
+			expect(text).toContain("edits");
+			expect(text).toContain("{path: string, edits: {oldText: string, newText: string}[]}");
+			expect(onCall).not.toHaveBeenCalled();
+		} finally {
+			await client.close();
+			await bridge.close();
+		}
 	});
 
 	it("keeps a pending tool alive past the client timeout with increasing progress", async () => {
@@ -256,7 +347,7 @@ describe("PiMcpBridge", () => {
 			expect(wrongType).toContain("/path");
 			expect(wrongType).not.toContain("4242");
 			const missing = await errorText({});
-			expect(missing).toContain("(root)");
+			expect(missing).toContain("(/: must have required properties path)");
 			expect(missing).toContain("path");
 			expect(onCall).not.toHaveBeenCalled();
 		} finally {
